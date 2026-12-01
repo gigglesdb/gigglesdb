@@ -924,7 +924,8 @@ impl Hub {
             let warnings = crate::policy::validate::validate_document(doc, snapshot, &records).map_err(crate::serve::errors)?;
             let mut policy = crate::policy::validate::served_dependents(doc, snapshot, &records).map_err(crate::serve::errors)?;
             policy.retired_domains = route_snapshot.map(|r| r.retired.iter().cloned().collect()).unwrap_or_default();
-            let warnings = warnings.into_iter().chain(crate::policy::validate::constraint_warnings(&policy, snapshot));
+            let warnings = warnings.into_iter().chain(crate::policy::validate::constraint_warnings(&policy, snapshot))
+            .chain(crate::policy::validate::dependent_warnings(snapshot));
             self.print_warnings(route, warnings);
             return Ok((Arc::new(policy), None));
         }
@@ -959,7 +960,8 @@ impl Hub {
         if let Some(store) = store.as_ref() {
             policy.retired_domains = bindings::load_retired(store.as_ref(), route).map_err(CompileError::binding)?;
         }
-        let warnings = warnings.into_iter().chain(crate::policy::validate::constraint_warnings(&policy, snapshot));
+        let warnings = warnings.into_iter().chain(crate::policy::validate::constraint_warnings(&policy, snapshot))
+            .chain(crate::policy::validate::dependent_warnings(snapshot));
         self.print_warnings(route, warnings);
         if let Some(store) = store.as_ref()
             && let Some(owed) = bindings::load_reset(store.as_ref(), route).map_err(CompileError::binding)? {
@@ -2750,13 +2752,16 @@ pub(crate) mod tests {
             reads: vec![ColumnRef { schema: "public".into(), table: "coupons".into(), column: "code".into() }],
             writes_table: None,
         });
+        let mut rls = trigger.clone();
+        rls.dependents.last_mut().unwrap().kind = DependentKind::Policy;
         let default = std::str::from_utf8(crate::first_run::DEFAULT_POLICY).unwrap();
         let shown = format!("{default}[[column]]\ntable='public.coupons'\nname='code_lower'\nshow=true\n");
         let masked = format!("{default}[[column]]\ntable='public.coupons'\nname='code'\nmasked=true\n");
         for (text, snapshot, accepted) in [
             (default, &generated, true),
             (masked.as_str(), &generated, true),
-            (default, &trigger, false),
+            (default, &trigger, true),
+            (default, &rls, true),
             (shown.as_str(), &generated, false),
         ] {
             let files = Files::new();
@@ -2776,7 +2781,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tokenize_compilation_still_refuses_dependents_reading_default_blind_columns() {
+    fn tokenize_compilation_still_refuses_rules_reading_default_blind_columns() {
         use crate::schema::{DependentKind, DependentObject};
         let files = Files::new();
         let hub = tokenize_hub(&files, &["a"]);
@@ -2784,12 +2789,12 @@ pub(crate) mod tests {
         let mut snapshot = customers(&[("email", 1)]);
         snapshot.dependents.push(DependentObject {
             name: "copy_email".into(),
-            kind: DependentKind::Trigger,
+            kind: DependentKind::Rule,
             reads: vec![customer_column("email")],
             writes_table: None,
         });
         let error = hub.register(test_route("a", snapshot)).unwrap_err();
-        assert!(error.contains("table public.customers: trigger copy_email reads blind column email"));
+        assert!(error.contains("table public.customers: rule copy_email reads blind column email"));
         assert!(hub.state.lock().unwrap().units[0].routes.is_empty());
     }
 
@@ -3415,10 +3420,10 @@ pub(crate) mod tests {
         hub.state.lock().unwrap().units[0].revisions.write().unwrap().policy = "rev-3-abc".into();
         let mut catalog = catalog;
         catalog.dependents.push(crate::schema::DependentObject {
-            name: "copy_email".into(), kind: crate::schema::DependentKind::Trigger,
+            name: "copy_email".into(), kind: crate::schema::DependentKind::Rule,
             reads: vec![customer_column("email")], writes_table: None,
         });
-        assert!(hub.register(test_route("a", catalog)).unwrap_err().contains("trigger copy_email reads blind column"));
+        assert!(hub.register(test_route("a", catalog)).unwrap_err().contains("rule copy_email reads blind column"));
         assert!(hub.state.lock().unwrap().units[0].routes.is_empty());
     }
 

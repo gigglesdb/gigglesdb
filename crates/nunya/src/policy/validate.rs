@@ -202,7 +202,7 @@ fn protected(treatment: Option<&Treatment>) -> Option<&'static str> {
 fn dependent_errors(policy: &Policy, snapshot: &Snapshot, generated: bool) -> Vec<PolicyError> {
     let mut lines = std::collections::BTreeSet::new();
     for dependent in &snapshot.dependents {
-        if matches!(dependent.kind, DependentKind::View | DependentKind::GeneratedColumn) {
+        if matches!(dependent.kind, DependentKind::View | DependentKind::GeneratedColumn | DependentKind::Trigger | DependentKind::Policy) {
             continue;
         }
         for column in &dependent.reads {
@@ -248,9 +248,8 @@ fn dependent_errors(policy: &Policy, snapshot: &Snapshot, generated: bool) -> Ve
         .collect()
 }
 
-/// Refuse dependents of a served policy that can copy protected columns outside
-/// the gateway: triggers, rules, row policies and change streams reading a blind
-/// or masked column, and shown generated columns reading one.
+/// Refuse unsafe rules, defaults, change streams and shown generated columns.
+/// Triggers and RLS are trusted upstream schema code, reported as advisories.
 pub fn validate_dependents(policy: &Policy, snapshot: &Snapshot) -> Result<(), Vec<PolicyError>> {
     let errors = dependent_errors(policy, snapshot, true);
     if errors.is_empty() {
@@ -333,7 +332,27 @@ pub fn check_route(doc: &PolicyDocument, snapshot: &Snapshot) -> Result<Vec<Poli
     let mut warnings = validate_document(doc, snapshot, &none)?;
     let policy = served_dependents(doc, snapshot, &super::bindings::project_fresh(doc, snapshot))?;
     warnings.extend(constraint_warnings(&policy, snapshot));
+    warnings.extend(dependent_warnings(snapshot));
     Ok(warnings)
+}
+
+/// The upstream schema-code trust boundary, once per kind rather than column.
+/// Catalog reads cannot prove what trigger bodies or policy routines do.
+pub fn dependent_warnings(snapshot: &Snapshot) -> Vec<PolicyWarning> {
+    let mut warnings = Vec::new();
+    for (kind, boundary) in [
+        (DependentKind::Trigger, "triggers are trusted upstream schema code; opaque bodies and side effects cannot be analysed; operators must protect every destination of copied or derived values, including audit tables and external sinks; Nunya enforces configured output treatments, not trigger side effects"),
+        (DependentKind::Policy, "RLS policies are trusted upstream authorization; catalog reads cover USING and WITH CHECK expressions, not called routine internals or side effects; upstream row visibility and write acceptance may depend on protected values; Nunya preserves upstream authorization and configured output treatments"),
+    ] {
+        let names: std::collections::BTreeSet<_> = snapshot.dependents.iter()
+            .filter(|d| d.kind == kind).map(|d| d.name.as_str()).collect();
+        if !names.is_empty() {
+            warnings.push(PolicyWarning {
+                message: format!("{boundary} ({})", names.into_iter().collect::<Vec<_>>().join(", ")),
+            });
+        }
+    }
+    warnings
 }
 
 /// Names-only warnings for masked and blind columns whose writes Nunya
@@ -683,10 +702,10 @@ mod tests {
         }
     }
     #[test]
-    fn dependent_trigger_is_named_and_view_is_allowed() {
+    fn dependent_rule_is_named_and_view_is_allowed() {
         let (policy, mut snapshot) = fixture(&[ColumnType::Text]);
         snapshot.dependents.push(DependentObject {
-            kind: DependentKind::Trigger,
+            kind: DependentKind::Rule,
             name: "audit_email".into(),
             reads: policy.columns.keys().cloned().collect(),
             writes_table: None,
@@ -694,7 +713,7 @@ mod tests {
         assert!(has(
             &policy,
             &snapshot,
-            "table public.customers: trigger audit_email reads blind column c0; Nunya cannot see what it copies: show c0 or remove the trigger"
+            "table public.customers: rule audit_email reads blind column c0; Nunya cannot see what it copies: show c0 or remove the rule"
         ));
         snapshot.dependents[0].kind = DependentKind::View;
         assert!(validate(&policy, &snapshot).is_ok());
@@ -1093,11 +1112,36 @@ mod generated_tests {
     }
 
     #[test]
+    fn default_trigger_and_rls_are_advisory_and_keep_every_column_protected() {
+        let mut snapshot = pg::tests::generated_snapshot();
+        for kind in [DependentKind::Trigger, DependentKind::Policy] {
+            snapshot.dependents.push(DependentObject {
+                kind, name: "public.coupons.audit_or_filter".into(),
+                reads: vec![coupons("code")], writes_table: None,
+            });
+        }
+        let doc = default_doc();
+        let warnings = check_route(&doc, &snapshot).unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].message.contains("opaque bodies and side effects cannot be analysed"));
+        assert!(warnings[1].message.contains("upstream row visibility and write acceptance may depend on protected values"));
+        let served = served_dependents(&doc, &snapshot, &project_fresh(&doc, &snapshot)).unwrap();
+        assert!(snapshot.relations.iter().flat_map(|r| r.columns.iter().map(|c|
+            column(&r.schema, &r.name, &c.name))).all(|c|
+            matches!(served.treatment(&c), Some(Treatment::Blind { .. } | Treatment::Masked { .. }))));
+        snapshot.dependents.push(DependentObject {
+            kind: DependentKind::Rule, name: "unsafe_rewrite".into(),
+            reads: vec![coupons("code")], writes_table: None,
+        });
+        assert!(messages(check_route(&doc, &snapshot))[0].contains("rule unsafe_rewrite reads blind column code"));
+    }
+
+    #[test]
     fn dependents_errors_are_one_line_per_column_grouped_by_table() {
         let mut snapshot = pg::tests::generated_snapshot();
         for (table, read) in [("people", "last_name"), ("coupons", "code"), ("people", "first_name")] {
             snapshot.dependents.push(DependentObject {
-                kind: DependentKind::Trigger,
+                kind: DependentKind::Rule,
                 name: format!("audit_{table}"),
                 reads: vec![column("public", table, read)],
                 writes_table: None,
@@ -1105,9 +1149,9 @@ mod generated_tests {
         }
         let errors = messages(check_route(&default_doc(), &snapshot));
         assert_eq!(errors, [
-            "table public.coupons: trigger audit_coupons reads blind column code; Nunya cannot see what it copies: show code or remove the trigger",
-            "table public.people: trigger audit_people reads blind column first_name; Nunya cannot see what it copies: show first_name or remove the trigger",
-            "table public.people: trigger audit_people reads blind column last_name; Nunya cannot see what it copies: show last_name or remove the trigger",
+            "table public.coupons: rule audit_coupons reads blind column code; Nunya cannot see what it copies: show code or remove the rule",
+            "table public.people: rule audit_people reads blind column first_name; Nunya cannot see what it copies: show first_name or remove the rule",
+            "table public.people: rule audit_people reads blind column last_name; Nunya cannot see what it copies: show last_name or remove the rule",
         ]);
         assert!(errors.iter().all(|e| !e.contains('\n')));
     }

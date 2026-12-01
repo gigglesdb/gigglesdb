@@ -697,3 +697,144 @@ async fn policy_check_uses_spanner_emulator_without_writing() -> ServeResult<()>
     assert_eq!(listing(&dir.0)?, before);
     Ok(())
 }
+
+/// Isolated catalog and login role; run only against a disposable PG database.
+async fn pg_dependents_fixture() -> ServeResult<(TestDir, tokio_postgres::Client, tokio::task::JoinHandle<()>, String)> {
+    let url = std::env::var("NUNYA_TEST_DEPENDENTS_PG")?;
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(async move { let _ = connection.await; });
+    let dir = TestDir::new()?;
+    let schema = dir.0.file_name().unwrap().to_string_lossy().replace('-', "_");
+    client.batch_execute(&format!(r#"
+        CREATE ROLE {schema} LOGIN PASSWORD 'synthetic-dependents-password';
+        CREATE SCHEMA {schema};
+        CREATE TABLE {schema}.messages(id bigint, tenant text, email text, body text);
+        CREATE TABLE {schema}.audit(email text);
+        CREATE FUNCTION {schema}.audit_message() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO {schema}.audit VALUES (NEW.email); RETURN NEW; END $$;
+        CREATE TRIGGER audit_message AFTER INSERT ON {schema}.messages
+        FOR EACH ROW EXECUTE FUNCTION {schema}.audit_message();
+        INSERT INTO {schema}.messages VALUES
+            (1, '{schema}', 'visible@example.test', 'visible secret'),
+            (2, 'other', 'hidden@example.test', 'hidden secret');
+        ALTER TABLE {schema}.messages ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY tenant_filter ON {schema}.messages
+            USING (tenant = current_user) WITH CHECK (email <> '');
+        GRANT USAGE ON SCHEMA {schema} TO {schema};
+        GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA {schema} TO {schema};
+    "#)).await?;
+    Ok((dir, client, driver, schema))
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PG 18.6 NUNYA_TEST_DEPENDENTS_PG (CREATE ROLE)"]
+async fn pg_snapshot_policy_reads_are_precise_including_whole_rows() -> ServeResult<()> {
+    use nunya::schema::{DependentKind, pg::{PgSchemaOptions, load_pg_snapshot}};
+    let (_dir, client, driver, schema) = pg_dependents_fixture().await?;
+    let result: ServeResult<()> = async {
+        client.batch_execute(&format!(r#"
+            CREATE POLICY constant_filter ON {schema}.messages USING (true);
+            CREATE POLICY whole_row ON {schema}.messages USING (to_jsonb(messages) ->> 'body' <> '');
+            CREATE POLICY check_whole ON {schema}.messages FOR INSERT WITH CHECK (to_jsonb(messages) ->> 'body' <> '');
+            CREATE POLICY cross_table ON {schema}.messages USING
+                (EXISTS(SELECT 1 FROM {schema}.audit WHERE audit.email=messages.email));
+            CREATE POLICY existence_only ON {schema}.messages USING
+                (EXISTS(SELECT 1 FROM {schema}.audit));
+            CREATE POLICY joined_row ON {schema}.messages USING
+                (EXISTS(SELECT 1 FROM ({schema}.messages m JOIN {schema}.audit a ON m.email=a.email) j
+                        WHERE to_jsonb(j) ->> 'body' <> ''));
+        "#)).await?;
+        let opts = PgSchemaOptions { schemas: vec![schema.clone()], search_path: vec![schema.clone()] };
+        let snapshot = load_pg_snapshot(&client, &opts, 1).await?;
+        let reads = |name: &str| {
+            snapshot.dependents.iter().find(|d| d.kind == DependentKind::Policy && d.name == name)
+                .unwrap().reads.iter().map(|c| (c.table.as_str(), c.column.as_str())).collect::<Vec<_>>()
+        };
+        assert_eq!(reads("tenant_filter"), [("messages", "email"), ("messages", "tenant")]);
+        assert_eq!(reads("constant_filter"), []);
+        assert_eq!(reads("existence_only"), []);
+        assert_eq!(reads("whole_row"), [("messages", "body"), ("messages", "email"), ("messages", "id"), ("messages", "tenant")]);
+        assert_eq!(reads("check_whole"), reads("whole_row"));
+        assert_eq!(reads("cross_table"), [("audit", "email"), ("messages", "email")]);
+        assert_eq!(reads("joined_row"), [("audit", "email"), ("messages", "body"), ("messages", "email"), ("messages", "id"), ("messages", "tenant")]);
+        // ALTER POLICY must change both the read-set and the snapshot fingerprint.
+        client.batch_execute(&format!("ALTER POLICY tenant_filter ON {schema}.messages USING (id > 0) WITH CHECK (body <> '')")).await?;
+        let refreshed = load_pg_snapshot(&client, &opts, 2).await?;
+        assert_ne!(snapshot.fingerprint, refreshed.fingerprint);
+        let reads = &refreshed.dependents.iter().find(|d| d.name == "tenant_filter").unwrap().reads;
+        assert_eq!(reads.iter().map(|c| c.column.as_str()).collect::<Vec<_>>(), ["body", "id"]);
+        Ok(())
+    }.await;
+    client.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {schema}")).await?;
+    driver.abort();
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PG 18.6 NUNYA_TEST_DEPENDENTS_PG (CREATE ROLE)"]
+async fn pg_first_start_with_trigger_and_rls_keeps_pii_protected() -> ServeResult<()> {
+    use nunya::mgmt::client::{AcquireParams, SessionSecret};
+    use nunya::state::model::Mode;
+    let (dir, direct, driver, schema) = pg_dependents_fixture().await?;
+    let result: ServeResult<()> = async {
+        let upstream: tokio_postgres::Config = std::env::var("NUNYA_TEST_DEPENDENTS_PG")?.parse()?;
+        let host = match upstream.get_hosts().first() {
+            Some(tokio_postgres::config::Host::Tcp(host)) => host,
+            _ => return Err("TCP upstream required".into()),
+        };
+        let port = upstream.get_ports()[0];
+        let ports = (0..3).map(|_| TcpListener::bind("127.0.0.1:0")).collect::<Result<Vec<_>, _>>()?;
+        let (wire, management, admin) = (ports[0].local_addr()?, ports[1].local_addr()?, ports[2].local_addr()?);
+        let config = dir.0.join("nunya.toml");
+        fs::write(dir.0.join("password"), "synthetic-dependents-password")?;
+        fs::write(&config, format!("listen='{wire}'\nadmin_listen='{admin}'\nschemas=['{schema}']\nsearch_path=['{schema}']\nsnapshot_refresh_ms=100\n[management]\nlisten='{management}'\n[upstream]\nhost='{host}'\nport={port}\nuser='{schema}'\ndbname='{}'\npassword_file='password'\n", upstream.get_dbname().unwrap_or("postgres")))?;
+        drop(ports);
+        assert!(!dir.0.join("policy.toml").exists());
+        let mut server = Server::start(&config)?;
+        ready(&mut server, wire).await?;
+        let document = parse_policy_document(&fs::read_to_string(dir.0.join("policy.toml"))?).unwrap();
+        assert_eq!(document.route_default, RouteDefault::Tokenize);
+        assert!(document.policy.columns.is_empty(), "no automatic Show exceptions");
+        let operator = operator_client(management, fs::read_to_string(dir.0.join("state/operator.secret"))?.trim())?;
+        let principal = operator.principals().await?.remove(0);
+        operator.set_grants(&principal.id, &[("postgres", Mode::ReadOnly)]).await?;
+        let secret = SessionSecret::generate();
+        let session = operator.acquire(AcquireParams {
+            route: "postgres".into(), mode: Some(Mode::ReadOnly), lifetime: None, isolated: false,
+            label: None, verifier: secret.verifier.clone(), secret_sha256: secret.sha256_hex.clone(),
+        }).await?;
+        let mut pg = tokio_postgres::Config::new();
+        pg.host("127.0.0.1").port(wire.port()).dbname("postgres")
+            .user(format!("session:{}", session.id)).password(secret.secret.as_bytes());
+        let (client, connection) = pg.connect(tokio_postgres::NoTls).await?;
+        let connection = tokio::spawn(async move { let _ = connection.await; });
+        let rows = client.simple_query("SELECT email, body FROM messages").await?;
+        let rows: Vec<_> = rows.iter().filter_map(|r| match r {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some(r), _ => None,
+        }).collect();
+        assert_eq!(rows.len(), 1, "upstream RLS still filters the hidden row");
+        for value in [rows[0].get(0).unwrap(), rows[0].get(1).unwrap()] {
+            assert!(value.starts_with("tok_"), "PII must remain tokenized");
+        }
+        assert!(client.simple_query("SELECT lower(email) FROM messages").await.is_err());
+        let audit = client.simple_query("SELECT email FROM audit").await?;
+        let audit: Vec<_> = audit.iter().filter_map(|r| match r {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0), _ => None,
+        }).collect();
+        assert_eq!(audit.len(), 2, "the upstream trigger copied both seeded addresses");
+        assert!(audit.iter().all(|v| v.starts_with("tok_")), "trigger destinations remain protected");
+        connection.abort();
+        // Allow multiple catalog refreshes; warnings must not repeat per column or tick.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let output = server.finish()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches("triggers are trusted upstream schema code").count(), 1, "{stderr}");
+        assert_eq!(stderr.matches("RLS policies are trusted upstream authorization").count(), 1, "{stderr}");
+        let check = nunya(&config, &["policy", "check"]).output()?;
+        assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+        Ok(())
+    }.await;
+    direct.batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {schema}")).await?;
+    driver.abort();
+    result
+}

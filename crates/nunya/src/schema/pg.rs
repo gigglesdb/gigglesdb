@@ -39,7 +39,37 @@ const SCHEMAS: &str = "SELECT nspname::text FROM pg_catalog.pg_namespace WHERE (
 const RELATIONS: &str = "SELECT c.oid,n.nspname::text,c.relname::text,c.relkind::text,CASE WHEN c.relkind IN ('v','m') THEN pg_catalog.pg_get_viewdef(c.oid,true) END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=ANY($1::text[]) ORDER BY 2,3";
 const COLUMNS: &str = "SELECT a.attname::text,pg_catalog.format_type(a.atttypid,a.atttypmod),t.typtype::text,CASE WHEN t.typelem<>0 AND t.typlen=-1 THEN pg_catalog.format_type(t.typelem,NULL) END,a.atttypmod,NOT a.attnotnull,CASE WHEN a.attgenerated<>'' THEN pg_catalog.pg_get_expr(d.adbin,d.adrelid) END,CASE WHEN a.attgenerated='' THEN pg_catalog.pg_get_expr(d.adbin,d.adrelid) END,et.typtype::text,a.attnum FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid LEFT JOIN pg_catalog.pg_type et ON et.oid=t.typelem LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=$1 AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum";
 const PRIMARY_KEY: &str = "SELECT a.attname::text FROM pg_catalog.pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum,ord) JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum WHERE i.indrelid=$1 AND i.indisprimary AND k.ord<=i.indnkeyatts ORDER BY k.ord";
-const DEPENDENTS: &str = "SELECT 'trigger'::text,tgname::text FROM pg_catalog.pg_trigger WHERE tgrelid=$1 AND NOT tgisinternal UNION ALL SELECT 'rule',rulename::text FROM pg_catalog.pg_rewrite WHERE ev_class=$1 AND rulename<>'_RETURN' UNION ALL SELECT 'policy',polname::text FROM pg_catalog.pg_policy WHERE polrelid=$1 ORDER BY 1,2";
+const DEPENDENTS: &str = "SELECT 'trigger'::text,tgname::text,oid FROM pg_catalog.pg_trigger WHERE tgrelid=$1 AND NOT tgisinternal UNION ALL SELECT 'rule',rulename::text,oid FROM pg_catalog.pg_rewrite WHERE ev_class=$1 AND rulename<>'_RETURN' UNION ALL SELECT 'policy',polname::text,oid FROM pg_catalog.pg_policy WHERE polrelid=$1 ORDER BY 1,2";
+// pg_policy has an AUTO dependency on its owning table even for USING (true).
+// Only NORMAL column dependencies describe expression reads, across BOTH USING
+// and WITH CHECK, including subqueries into other relations. Whole-row Vars add
+// no column dependency in PostgreSQL, so recover their composite relation type
+// from the catalog expression trees. This describes explicit expression reads,
+// not the internals of called routines (see the policy trust-boundary warning).
+// Anonymous whole joined rows have RECORD rather than a relation's composite
+// type. In that case conservatively expand the referenced base relations.
+const POLICY_READS: &str = r#"WITH whole_types AS (
+ SELECT v.typ[1]::oid AS oid FROM pg_catalog.pg_policy p
+ CROSS JOIN LATERAL pg_catalog.regexp_matches(COALESCE(p.polqual::text,'') || ' ' || COALESCE(p.polwithcheck::text,''), '\{VAR :varno [0-9]+ :varattno 0 :vartype ([0-9]+)', 'g') v(typ)
+ WHERE p.oid=$1
+), refs AS (
+ SELECT d.refobjid AS relid,d.refobjsubid AS attnum
+ FROM pg_catalog.pg_depend d
+ WHERE d.classid='pg_catalog.pg_policy'::regclass AND d.objid=$1
+ AND d.refclassid='pg_catalog.pg_class'::regclass AND d.deptype='n' AND d.refobjsubid>0
+ UNION
+ SELECT t.typrelid,0 FROM whole_types v JOIN pg_catalog.pg_type t ON t.oid=v.oid WHERE t.typrelid<>0
+ UNION
+ SELECT d.refobjid,0 FROM pg_catalog.pg_depend d
+ WHERE d.classid='pg_catalog.pg_policy'::regclass AND d.objid=$1
+ AND d.refclassid='pg_catalog.pg_class'::regclass AND d.deptype='n'
+ AND EXISTS(SELECT 1 FROM whole_types WHERE oid='record'::regtype)
+)
+SELECT DISTINCT n.nspname::text,c.relname::text,a.attname::text
+FROM refs r JOIN pg_catalog.pg_class c ON c.oid=r.relid
+JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND (r.attnum=0 OR a.attnum=r.attnum)
+ORDER BY 1,2,3"#;
 const VIEW_READS: &str = "SELECT DISTINCT n.nspname::text,c.relname::text,a.attname::text FROM pg_catalog.pg_rewrite r JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_rewrite'::regclass AND d.objid=r.oid AND d.refclassid='pg_catalog.pg_class'::regclass JOIN pg_catalog.pg_class c ON c.oid=d.refobjid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND (d.refobjsubid=0 OR a.attnum=d.refobjsubid) WHERE r.ev_class=$1 AND d.refobjid<>r.ev_class ORDER BY 1,2,3";
 // A generated column depends on each column its expression reads (on the column
 // itself in PostgreSQL 12+, on its pg_attrdef row for defaults). A whole-row
@@ -188,9 +218,17 @@ pub async fn load_pg_snapshot(
                     _ => return Err(unavailable()),
                 };
                 dependents.push(DependentObject {
-                    kind,
                     name: get(&r, 1)?,
-                    reads: reads.clone(),
+                    reads: if kind == DependentKind::Policy {
+                        client.query(POLICY_READS, &[&get::<u32>(&r, 2)?])
+                            .await.map_err(|_| unavailable())?
+                            .iter().map(|r| Ok(ColumnRef {
+                                schema: get(r, 0)?, table: get(r, 1)?, column: get(r, 2)?,
+                            })).collect::<Result<Vec<_>, Refusal>>()?
+                    } else {
+                        reads.clone()
+                    },
+                    kind,
                     writes_table: None,
                 });
             }
