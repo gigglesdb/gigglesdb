@@ -55,6 +55,11 @@ pub enum ValueSource {
     Null,
     /// Computed.
     Computed(Label), // any other expression, with its joined label
+    /// A bare server-side value generator the caller cannot steer
+    /// (GENERATE_UUID(), gen_random_uuid(), PENDING_COMMIT_TIMESTAMP(),
+    /// nextval('sequence'), GET_NEXT_SEQUENCE_VALUE(SEQUENCE s)); otherwise
+    /// treated exactly like `Computed(Label::Plain)`.
+    Generated,
 }
 
 /// Context.

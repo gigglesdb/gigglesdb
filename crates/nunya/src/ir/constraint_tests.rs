@@ -989,3 +989,127 @@ mod mixed_keys {
         refused(delete("seats"), NyCode::TokenOutsideDomain, "seat delete");
     }
 }
+
+/// Bare server-side generators are not values the caller chose: they write
+/// into constrained masked columns like DEFAULT, and are never NULL.
+mod generators {
+    use super::*;
+
+    #[test]
+    fn postgres_generators_write_into_masked_keys() {
+        for sql in [
+            // A masked unique column (simple and extended protocol, ON
+            // CONFLICT, RETURNING) and a masked primary key.
+            "INSERT INTO api_keys (id, secret) VALUES (1, gen_random_uuid())",
+            "INSERT INTO api_keys (id, secret, note) VALUES ($1, gen_random_uuid(), $2) RETURNING id",
+            "INSERT INTO api_keys (id, secret) VALUES (1, pg_catalog.gen_random_uuid()) ON CONFLICT DO NOTHING",
+            "INSERT INTO vault (code, body) VALUES (nextval('vault_code_seq'), 'x')",
+            "INSERT INTO vault (code, body) VALUES (nextval('vault_code_seq'::regclass), $1)",
+            "INSERT INTO promos (id, code) VALUES (1, gen_random_uuid())",
+        ] {
+            pg(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+        }
+        // Never NULL, so a NULL-equal key accepts it too (api_keys is left out
+        // here: its omitted owner is a NULL under a NULL-equal composite key).
+        for sql in [
+            "INSERT INTO vault (code, body) VALUES (gen_random_uuid(), 'x')",
+            "INSERT INTO vault (code, body) VALUES (nextval('vault_code_seq'), $1) RETURNING body",
+            "INSERT INTO promos (id, code, label) VALUES (1, gen_random_uuid(), 'x')",
+        ] {
+            pg_with(true, sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+        }
+        // Mixed with caller input, cast, or not in the bare form: as before.
+        for sql in [
+            "INSERT INTO api_keys (id, secret) VALUES (1, concat($1, gen_random_uuid()))",
+            "INSERT INTO api_keys (id, secret) VALUES (1, gen_random_uuid()::text)",
+            "INSERT INTO api_keys (id, secret) VALUES (1, lower($1) || gen_random_uuid())",
+            "INSERT INTO api_keys (id, secret) SELECT id, gen_random_uuid() FROM notes",
+            "INSERT INTO api_keys (id, secret) VALUES (1, 'guess')",
+            "INSERT INTO vault (code, body) VALUES (gen_random_uuid(1), 'x')",
+        ] {
+            refused(pg(sql), NyCode::MaskedExpression, sql);
+        }
+        for sql in [
+            "INSERT INTO vault (code, body) VALUES (nextval($1), 'x')",
+            "INSERT INTO vault (code, body) VALUES (nextval(lower('s')), 'x')",
+            "INSERT INTO vault (code, body) VALUES (nextval('s'::text), 'x')",
+        ] {
+            refused(pg(sql), NyCode::NotAnalysable, sql);
+        }
+        // Rekeying a referenced row is refused whatever the new value.
+        assert!(
+            refused(pg("UPDATE api_keys SET secret = gen_random_uuid() WHERE id = 1"), NyCode::MaskedExpression, "rekey")
+                .message()
+                .contains("referenced by foreign key")
+        );
+        // A blind column takes only tokens, so a generated value there is
+        // refused by the blind-write rule, before any constraint check.
+        refused(pg("INSERT INTO coupons (id, code) VALUES (1, gen_random_uuid())"), NyCode::BlindOperation, "blind");
+    }
+
+    #[test]
+    fn postgres_generators_are_plain_values_elsewhere() {
+        pg("SELECT gen_random_uuid(), nextval('notes_id_seq')").unwrap();
+        pg("INSERT INTO notes (id, body) VALUES (nextval('notes_id_seq'), gen_random_uuid())").unwrap();
+        refused(pg("SELECT id FROM coupons WHERE code = gen_random_uuid()"), NyCode::BlindOperation, "blind equality");
+        // A user routine of the same name is not the generator.
+        let (snapshot, policy) = fixture("public");
+        let snapshot = snapshot.with_user_routines(vec!["nextval".into()]);
+        let statements = PgLowering.lower("INSERT INTO vault (code) VALUES (nextval('s'))", &snapshot, &policy, &[]);
+        assert_eq!(statements.unwrap_err().code, NyCode::NotAnalysable);
+    }
+
+    #[test]
+    fn googlesql_generators_write_into_masked_keys() {
+        for sql in [
+            "INSERT INTO api_keys (id, secret) VALUES (1, GENERATE_UUID())",
+            "INSERT INTO api_keys (id, secret, note) VALUES (@id, GENERATE_UUID(), @note) THEN RETURN id",
+            "INSERT INTO vault (code, body) VALUES (generate_uuid(), 'x') THEN RETURN body",
+            "INSERT INTO api_keys (id, secret) VALUES (1, PENDING_COMMIT_TIMESTAMP())",
+        ] {
+            gsql(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+        }
+        for sql in [
+            "INSERT INTO vault (code, body) VALUES (GENERATE_UUID(), @body) THEN RETURN body",
+            "INSERT INTO vault (code, body) VALUES (PENDING_COMMIT_TIMESTAMP(), 'x')",
+        ] {
+            gsql_with(true, sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+        }
+        for sql in [
+            "INSERT INTO api_keys (id, secret) VALUES (1, CONCAT(@p, GENERATE_UUID()))",
+            "INSERT INTO api_keys (id, secret) VALUES (1, LOWER(GENERATE_UUID())) THEN RETURN id",
+            "INSERT INTO api_keys (id, secret) VALUES (1, @guess)",
+        ] {
+            refused(gsql(sql), NyCode::MaskedExpression, sql);
+        }
+        assert!(
+            refused(gsql("UPDATE api_keys SET secret = GENERATE_UUID() WHERE id = 1"), NyCode::MaskedExpression, "rekey")
+                .message()
+                .contains("referenced by foreign key")
+        );
+        refused(gsql("INSERT INTO coupons (id, code) VALUES (1, GENERATE_UUID())"), NyCode::BlindOperation, "blind");
+        // GET_NEXT_SEQUENCE_VALUE(SEQUENCE s) is outside the parsed GoogleSQL
+        // subset, and PENDING_COMMIT_TIMESTAMP with arguments is no generator.
+        for sql in [
+            "INSERT INTO vault (code, body) VALUES (GET_NEXT_SEQUENCE_VALUE(SEQUENCE vault_seq), 'x')",
+            "INSERT INTO vault (code, body) VALUES (PENDING_COMMIT_TIMESTAMP(@p), 'x')",
+        ] {
+            refused(gsql(sql), NyCode::NotAnalysable, sql);
+        }
+    }
+
+    #[test]
+    fn mutations_carry_values_not_generators() {
+        // A mutation cell is a value; Spanner's commit-timestamp placeholder
+        // string is a caller-written value like any other.
+        refused(
+            mutate(mutation::Operation::Insert(write(
+                "api_keys",
+                &["id", "secret"],
+                vec![text("1"), text("spanner.commit_timestamp()")],
+            ))),
+            NyCode::MaskedExpression,
+            "placeholder",
+        );
+    }
+}

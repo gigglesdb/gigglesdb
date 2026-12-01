@@ -1321,7 +1321,8 @@ impl NunyaSpanner {
             | ValueSource::Column { .. }
             | ValueSource::NonTokenText
             | ValueSource::Null
-            | ValueSource::Computed(_) => {
+            | ValueSource::Computed(_)
+            | ValueSource::Generated => {
                 return Err(NyCode::NotAnalysable);
             }
         };

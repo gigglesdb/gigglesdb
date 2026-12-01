@@ -29,6 +29,40 @@ fn allowed_operator(op: &str, snapshot: &Snapshot) -> bool {
             | "!~*"
     )
 }
+/// Whether a call is a bare server-side value generator the caller cannot
+/// steer: `gen_random_uuid()`, or `nextval` of a literal sequence name (text
+/// or cast to regclass). Any other form is lowered as an ordinary call, and a
+/// user routine of the same name never counts.
+fn generator(name: &str, f: &p::FuncCall, snapshot: &Snapshot) -> Result<bool> {
+    if f.agg_star || f.agg_distinct || f.agg_filter.is_some() {
+        return Ok(false);
+    }
+    if snapshot.user_routines.iter().any(|routine| routine == name) {
+        return Ok(false);
+    }
+    let text = |n: &p::Node| -> Result<bool> {
+        Ok(matches!(node(n)?, NodeEnum::AConst(c)
+            if !c.isnull && matches!(c.val, Some(p::a_const::Val::Sval(_)))))
+    };
+    Ok(match (name, f.args.as_slice()) {
+        ("gen_random_uuid", []) => true,
+        ("nextval", [arg]) => match node(arg)? {
+            NodeEnum::TypeCast(c) => {
+                let names = match c.type_name.as_ref() {
+                    Some(t) if t.typmods.is_empty() && t.array_bounds.is_empty() && !t.setof => {
+                        strings(&t.names)?
+                    }
+                    _ => return Ok(false),
+                };
+                matches!(names.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                    ["regclass"] | ["pg_catalog", "regclass"])
+                    && c.arg.as_deref().map(text).transpose()?.unwrap_or(false)
+            }
+            _ => text(arg)?,
+        },
+        _ => false,
+    })
+}
 /// A lowered expression with pass-through and sensitive-input provenance.
 pub(super) struct Expr {
     /// The result information-flow label.
@@ -469,6 +503,9 @@ impl State<'_> {
                     || name.starts_with("json_extract_path") || name.starts_with("jsonb_extract_path")
                     || name.starts_with("json_each") || name.starts_with("jsonb_each") {
                     return Err(json_extract::refusal());
+                }
+                if !self.view_body && generator(&name, f, self.snapshot)? {
+                    return Ok(Expr::plain(ValueSource::Generated));
                 }
                 let aggregate = functions::aggregate(&name, self.snapshot).ok_or_else(refuse)?;
                 if let Some(filter) = &f.agg_filter {

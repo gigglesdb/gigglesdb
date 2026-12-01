@@ -476,6 +476,16 @@ impl State<'_> {
                     return Err(refuse());
                 }
                 let name = f.name.0[0].value.to_lowercase();
+                // A bare server-side generator the caller cannot steer.
+                if matches!(name.as_str(), "generate_uuid" | "pending_commit_timestamp")
+                    && matches!(&f.args, a::FunctionArguments::List(l)
+                        if l.args.is_empty() && l.clauses.is_empty() && l.duplicate_treatment.is_none())
+                    && !self.snapshot.user_routines.iter().any(|n| n.to_lowercase() == name)
+                {
+                    let mut e = Expr::plain();
+                    e.value = ValueSource::Generated;
+                    return Ok(e);
+                }
                 let agg = aggregate(&name).ok_or_else(refuse)?;
                 let mut es = vec![];
                 let mut distinct = false;

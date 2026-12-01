@@ -32,7 +32,8 @@ fn source(value: &ValueSource, snapshot: &Snapshot) -> Result<(), Refusal> {
         | ValueSource::NonTokenText
         | ValueSource::Null
         | ValueSource::JsonLeaf(_)
-        | ValueSource::Computed(_) => {}
+        | ValueSource::Computed(_)
+        | ValueSource::Generated => {}
     }
     Ok(())
 }
@@ -69,6 +70,7 @@ fn blind(
             ..
         }
         | ValueSource::Computed(_)
+        | ValueSource::Generated
         | ValueSource::Null => return Err(refusal(NyCode::BlindOperation)),
     }
     Ok(())
@@ -79,12 +81,16 @@ enum Written {
     Nothing,
     /// A token (or same-domain blind value) of the column's domain.
     Token,
+    /// A bare server-side generator: never NULL, and not a value the caller
+    /// chose.
+    Generated,
     /// Any other value, including every computed expression.
     Chosen,
 }
 fn written(write: &WriteTarget) -> Written {
     match (&write.label, &write.value) {
         (_, ValueSource::Null) => Written::Nothing,
+        (_, ValueSource::Generated) => Written::Generated,
         (Label::Blind(_), ValueSource::Param(_) | ValueSource::Literal { .. }) => Written::Token,
         (
             Label::Blind(domain),
@@ -424,9 +430,10 @@ fn delete_guard(stmt: &ResolvedStatement, policy: &Policy, coverages: &[Coverage
 /// are each plain on both sides or blind in one domain on both sides; never
 /// into a check, exclusion, expression or partial index over a blind column.
 /// NULL, DEFAULT and omitted values are allowed, except in a primary key or
-/// unique constraint over a masked column that treats NULLs as equal. The
-/// referenced side of a foreign key counts only for writes that change an
-/// existing row.
+/// unique constraint over a masked column that treats NULLs as equal. A bare
+/// server-side generator ([`ValueSource::Generated`]) is allowed like DEFAULT,
+/// and is never NULL. The referenced side of a foreign key counts only for
+/// writes that change an existing row, whatever the new value.
 fn constraint_guard(
     stmt: &ResolvedStatement,
     policy: &Policy,
@@ -438,11 +445,8 @@ fn constraint_guard(
     let coverages = coverages(snapshot);
     delete_guard(stmt, policy, &coverages)?;
     for write in &stmt.writes {
-        let (nothing, token) = match written(write) {
-            Written::Nothing => (true, false),
-            Written::Token => (false, true),
-            Written::Chosen => (false, false),
-        };
+        let written = written(write);
+        let token = matches!(written, Written::Token);
         for coverage in coverages.iter().filter(|c| c.covers(&write.column)) {
             let constraint = coverage.constraint;
             if constraint.kind == crate::schema::ConstraintKind::FkReferenced {
@@ -454,9 +458,14 @@ fn constraint_guard(
                 }
                 referenced_guard(coverage, &write.column.table, policy)?;
             }
-            if nothing {
-                null_guard(&write.column, coverage, policy)?;
-                continue;
+            match written {
+                Written::Nothing => {
+                    null_guard(&write.column, coverage, policy)?;
+                    continue;
+                }
+                // Like DEFAULT, but never NULL, so no NULL-equal rule applies.
+                Written::Generated => continue,
+                Written::Token | Written::Chosen => {}
             }
             let unresolved = constraint.kind.is_foreign_key() && constraint.other.is_empty();
             let masked = coverage
@@ -578,7 +587,8 @@ pub fn check(
                 | ValueSource::Column { .. }
                 | ValueSource::NonTokenText
                 | ValueSource::Null
-                | ValueSource::Computed(_) => {
+                | ValueSource::Computed(_)
+                | ValueSource::Generated => {
                     return Err(refusal(NyCode::NotAnalysable));
                 }
             }
@@ -700,7 +710,8 @@ pub fn check(
                         label: Label::Plain,
                         ..
                     }
-                    | ValueSource::Computed(Label::Plain) => {}
+                    | ValueSource::Computed(Label::Plain)
+                    | ValueSource::Generated => {}
                     ValueSource::JsonLeaf(_) => return Err(refusal(NyCode::MaskedExpression)),
                     ValueSource::Column { label, .. } | ValueSource::Computed(label) => {
                         let code = if write.label == Label::Masked {
