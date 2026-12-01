@@ -210,6 +210,9 @@ struct State<'a> {
 }
 impl State<'_> {
     fn label(&self, col: &ColumnRef) -> Label {
+        if self.policy.json_filter(col).is_some() {
+            return Label::Masked;
+        }
         match self.policy.treatment(col) {
             Some(Treatment::Blind { domain }) => Label::Blind(domain.clone()),
             Some(Treatment::Masked { .. }) => Label::Masked,
@@ -261,7 +264,7 @@ impl Lowering for PgLowering {
         policy: &Policy,
         _param_types: &[Option<ColumnType>],
     ) -> Result<Vec<ResolvedStatement>> {
-        let hints = if snapshot.spanner_pg { crate::dialect::spanner_hints::Hints::pg(sql)? } else { Default::default() };
+        let hints = crate::dialect::spanner_hints::Hints::pg(sql, snapshot.spanner_pg)?;
         let parsed = pg_query::parse(sql, 0).map_err(|_| refuse())?;
         if !hints.is_empty() && parsed.protobuf.stmts.len() != 1 { return Err(refuse()); }
         let mut statements = Vec::new();

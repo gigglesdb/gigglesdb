@@ -1649,6 +1649,30 @@ fn extraction_fixture(mode: crate::json::filter::JsonMode) -> (Snapshot, Policy)
 }
 
 #[test]
+fn column_show_cannot_unmask_json_path_rules() {
+    let (snapshot, mut policy) = extraction_fixture(crate::json::filter::JsonMode::Show);
+    let column = policy.json_filters.keys().next().unwrap().clone();
+    policy.columns.insert(column, Treatment::Show);
+    let statements = PgLowering.lower("SELECT body FROM notes", &snapshot, &policy, &[]).unwrap();
+    assert_eq!(statements[0].outputs[0].label, Label::Masked);
+    for sql in [
+        "SELECT lower(body::text) FROM notes",
+        "SELECT body FROM notes ORDER BY body",
+        "SELECT body, COUNT(*) FROM notes GROUP BY body",
+        "SELECT id FROM notes WHERE body IS NULL",
+        "SELECT body->>'blind' FROM notes ORDER BY 1",
+        "SELECT body->>'masked' FROM notes ORDER BY 1",
+    ] {
+        let result = PgLowering.lower(sql, &snapshot, &policy, &[])
+            .and_then(|stmts| crate::ir::check::check(&stmts[0], &policy, &snapshot));
+        assert!(result.is_err(), "{sql}");
+    }
+    let statements = PgLowering.lower("SELECT body->>'show' FROM notes ORDER BY 1", &snapshot, &policy, &[]).unwrap();
+    let plan = crate::ir::check::check(&statements[0], &policy, &snapshot).unwrap();
+    assert_eq!(plan.outputs, [OutputRewrite::Pass]);
+}
+
+#[test]
 fn json_extraction_analyzer_matrix() {
     use crate::json::filter::JsonMode;
     for mode in [JsonMode::Show, JsonMode::Tokenize] {

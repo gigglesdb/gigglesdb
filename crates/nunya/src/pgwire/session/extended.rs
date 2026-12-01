@@ -479,13 +479,13 @@ impl Session {
                         return Err(failure(NyCode::SchemaStale));
                     }
                     let snapshot = self.pin_snapshot(snapshot)?;
-                    if snapshot.spanner_pg && !mode.permits_write()
-                        && crate::dialect::spanner_hints::Hints::pg(&p.sql)?.requires_write() {
+                    let hints = crate::dialect::spanner_hints::Hints::pg(&p.sql, snapshot.spanner_pg)?;
+                    if !mode.permits_write() && hints.requires_write() {
                         return Err(failure(NyCode::StatementNotAllowed));
                     }
                     // Access-path metadata deliberately preserves legacy fingerprints;
                     // revalidate hinted prepared SQL against the current catalog on every execute.
-                    if snapshot.spanner_pg && !crate::dialect::spanner_hints::Hints::pg(&p.sql)?.is_empty() {
+                    if !hints.is_empty() {
                         self.ctx.lowering.lower(&p.sql, &snapshot, &p.policy, &[])?;
                     }
                     if (self.ctx.clock)().saturating_sub(snapshot.taken_at_unix_ms)

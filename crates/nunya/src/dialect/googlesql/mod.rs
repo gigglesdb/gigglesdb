@@ -290,6 +290,9 @@ impl Lowering for GoogleSqlLowering {
 }
 impl State<'_> {
     fn label(&self, c: &ColumnRef) -> Label {
+        if self.policy.json_filter(c).is_some() {
+            return Label::Masked;
+        }
         match self.policy.treatment(c) {
             Some(Treatment::Blind { domain }) => Label::Blind(domain.clone()),
             Some(Treatment::Masked { .. }) => Label::Masked,

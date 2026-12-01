@@ -460,8 +460,8 @@ impl Session {
             {
                 return Err(failure(NyCode::SchemaStale));
             }
-            if snapshot.spanner_pg && !mode.permits_write()
-                && crate::dialect::spanner_hints::Hints::pg(sql)?.requires_write() {
+            let hints = crate::dialect::spanner_hints::Hints::pg(sql, snapshot.spanner_pg)?;
+            if !mode.permits_write() && hints.requires_write() {
                 return Err(failure(NyCode::StatementNotAllowed));
             }
             let lowered = self.ctx.lowering.lower(sql, &snapshot, &policy, &[]);
@@ -2179,6 +2179,47 @@ pub(crate) mod tests {
         assert!(out.upstream.is_empty());
         let out = session.frontend(Frontend::Query("SELECT value FROM items".into()));
         assert!(matches!(out.upstream.as_slice(), [Frontend::Query(_)]));
+    }
+    #[test]
+    fn optimizer_comment_hints_never_forward_on_query_or_parse() {
+        for spanner_pg in [false, true] {
+            let f = Fixture::new();
+            let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+            snapshot.spanner_pg = spanner_pg;
+            *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+            let mut sqls = vec![
+                "/*+ IndexScan(items by_value) */ SELECT value FROM items LIMIT 1",
+                "SELECT value FROM items LIMIT 1 /*+ IndexScan(items by_value) */",
+            ];
+            if !spanner_pg {
+                sqls.push("/*@ OPTIMIZER_VERSION=latest_version */ SELECT value FROM items");
+                sqls.push("SELECT value FROM items /*@ FORCE_INDEX=_BASE_TABLE */");
+            }
+            for sql in sqls {
+                for msg in [
+                    Frontend::Query(sql.into()),
+                    Frontend::Parse { name: "s".into(), query: sql.into(), param_types: vec![] },
+                ] {
+                    let out = f.session().frontend(msg);
+                    assert_eq!(code(&out), "NY004", "{spanner_pg}: {sql}");
+                    assert!(out.upstream.is_empty(), "{spanner_pg}: {sql}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn hinted_execute_refuses_if_spanner_loader_metadata_disappears() {
+        let f = Fixture::new();
+        let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+        snapshot.spanner_pg = true;
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot.clone());
+        let mut session = f.session();
+        prepare_admission_portal(&mut session, "SELECT value FROM items /*@ FORCE_INDEX=_BASE_TABLE */");
+        snapshot.spanner_pg = false;
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+        let out = session.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+        assert_eq!(code(&out), "NY004");
+        assert!(out.upstream.is_empty());
     }
     #[test]
     fn spanner_pg_lock_hints_need_write_admission_for_query_and_execute() {

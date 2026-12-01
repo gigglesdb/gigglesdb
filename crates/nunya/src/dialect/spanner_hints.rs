@@ -230,7 +230,7 @@ impl Hints {
         Ok((hints, blanked))
     }
     /// PostgreSQL's scanner owns literal and nested-comment boundaries.
-    pub(crate) fn pg(sql: &str) -> Result<Self> {
+    pub(crate) fn pg(sql: &str, spanner_pg: bool) -> Result<Self> {
         use pg_query::protobuf::Token as P;
         let tokens = pg_query::scan(sql).map_err(|_| refuse())?.tokens;
         let mut hints = Self::default();
@@ -244,11 +244,19 @@ impl Hints {
                     .strip_prefix("/*")
                     .and_then(|s| s.strip_suffix("*/"))
                     .ok_or_else(refuse)?;
-                if body.contains("/*") {
+                if spanner_pg && body.contains("/*") {
+                    return Err(refuse());
+                }
+                // PostgreSQL extensions can interpret optimizer comments too.
+                // Scan every route, including nested comments, without treating
+                // literal contents or ordinary PostgreSQL comments as hints.
+                if raw.contains("/*+")
+                    || (!spanner_pg && body.split("/*").any(|part| part.trim_start().starts_with('@')))
+                {
                     return Err(refuse());
                 }
                 if let Some(body) = body.trim_start().strip_prefix('@') {
-                    if !raw.is_ascii() {
+                    if !spanner_pg || !raw.is_ascii() {
                         return Err(refuse());
                     }
                     let values = Tokenizer::new(&BigQueryDialect {}, body)
@@ -583,6 +591,62 @@ mod tests {
         }
     }
     #[test]
+    fn comments_between_google_sql_hint_delimiters_refuse() {
+        let (s, p) = fixture();
+        for sql in [
+            "SELECT id FROM records @/*x*/{FORCE_INDEX=_BASE_TABLE}",
+            "SELECT id FROM records @ --x\n{FORCE_INDEX=_BASE_TABLE}",
+            "SELECT id FROM records @/*x*/{FORCE_INDEX=by_secret}",
+            "SELECT id FROM records @ --x\n{FORCE_INDEX=by_secret}",
+        ] {
+            assert_eq!(lower_gsql(sql, &s, &p).unwrap_err().code, NyCode::NotAnalysable, "{sql}");
+        }
+    }
+    #[test]
+    fn plain_postgres_refuses_spanner_hints_without_loader_metadata() {
+        let (s, p) = fixture();
+        assert!(!s.spanner_pg);
+        for sql in [
+            "/*@ OPTIMIZER_VERSION=latest_version */ SELECT id FROM records",
+            "SELECT id FROM records /*@ FORCE_INDEX=by_id */",
+            "SELECT id FROM records /*@ FORCE_INDEX=by_secret */",
+            "SELECT id FROM records /*@ FORCE_INDEX=_BASE_TABLE */",
+            "SELECT 1 /* plain /*@ SCAN_METHOD=ROW */ */",
+        ] {
+            assert_eq!(PgLowering.lower(sql, &s, &p, &[]).unwrap_err().code, NyCode::NotAnalysable, "{sql}");
+        }
+    }
+    #[test]
+    fn postgres_optimizer_comments_refuse_on_every_route_and_position() {
+        let (mut s, p) = fixture();
+        for spanner_pg in [false, true] {
+            s.spanner_pg = spanner_pg;
+            for sql in [
+                "/*+ IndexScan(records by_secret) */ SELECT id FROM records LIMIT 1",
+                "SELECT /*+ IndexScan(records by_secret) */ id FROM records LIMIT 1",
+                "SELECT id FROM records /*+ IndexScan(records by_secret) */ LIMIT 1",
+                "SELECT id FROM records LIMIT 1 /*+ IndexScan(records by_secret) */",
+                "SELECT 1; /*+ IndexScan(records by_secret) */ SELECT id FROM records",
+                "SELECT 1 /* plain /*+ IndexScan(records by_secret) */ */",
+            ] {
+                assert_eq!(PgLowering.lower(sql, &s, &p, &[]).unwrap_err().code, NyCode::NotAnalysable, "{spanner_pg}: {sql}");
+            }
+            for sql in [
+                "SELECT '/*+ IndexScan(records by_secret) */'",
+                "SELECT $$/*+ IndexScan(records by_secret) */$$",
+                "SELECT '/*@ FORCE_INDEX=by_secret */'",
+                "SELECT 1 /* plain comment */",
+                "SELECT 1 /* + ordinary comment */",
+                "SELECT 1 -- /*+ IndexScan(records by_secret) */\n",
+            ] {
+                let stmts = PgLowering.lower(sql, &s, &p, &[]).unwrap_or_else(|e| panic!("{spanner_pg}: {sql}: {e:?}"));
+                check(&stmts[0], &p, &s).unwrap();
+                assert!(stmts[0].canonical_sql.is_none());
+            }
+            assert!(Hints::pg("SELECT E'/*+ IndexScan(records by_secret) */'", spanner_pg).unwrap().is_empty());
+        }
+    }
+    #[test]
     fn pg_comment_hints_use_the_same_guard_and_preserve_literals() {
         let (mut s, p) = fixture();
         s.spanner_pg = true;
@@ -618,11 +682,11 @@ mod tests {
                 "{sql}"
             );
         }
-        assert!(Hints::pg("SELECT E'/*@ UNSAFE=TRUE */'").unwrap().is_empty());
+        assert!(Hints::pg("SELECT E'/*@ UNSAFE=TRUE */'", true).unwrap().is_empty());
         s.spanner_pg = false;
         PgLowering
             .lower(
-                "/*@ UNSAFE=TRUE */ SELECT 1 /* plain /* nested */ */",
+                "/* plain */ SELECT 1 /* plain /* nested */ */",
                 &s,
                 &p,
                 &[],
@@ -635,7 +699,7 @@ mod tests {
         let (h, _) = Hints::gsql(sql).unwrap();
         assert!(h.requires_write());
         assert!(
-            Hints::pg("/*@ LOCK_SCANNED_RANGES=SHARED */ SELECT 1")
+            Hints::pg("/*@ LOCK_SCANNED_RANGES=SHARED */ SELECT 1", true)
                 .unwrap()
                 .requires_write()
         );

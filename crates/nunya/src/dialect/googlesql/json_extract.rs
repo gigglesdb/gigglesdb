@@ -592,6 +592,18 @@ mod tests {
         let (snapshot, mut policy) = fixture(JsonMode::Show);
         let column = policy.json_filters.keys().next().unwrap().clone();
         policy.columns.insert(column, Treatment::Show);
+        let (stmt, _) = lower_gsql("SELECT doc FROM docs", &snapshot, &policy).unwrap();
+        assert_eq!(stmt.outputs[0].label, Label::Masked);
+        for sql in [
+            "SELECT TO_JSON_STRING(doc) FROM docs",
+            "SELECT doc FROM docs ORDER BY doc",
+            "SELECT doc, COUNT(*) FROM docs GROUP BY doc",
+            "SELECT email FROM docs WHERE doc IS NULL",
+        ] {
+            let result = lower_gsql(sql, &snapshot, &policy)
+                .and_then(|(stmt, _)| crate::ir::check::check(&stmt, &policy, &snapshot));
+            assert!(result.is_err(), "{sql}");
+        }
         for path in ["secret", "hidden"] {
             let sql = format!("SELECT JSON_VALUE(doc, '$.{path}') FROM docs GROUP BY 1 ORDER BY 1");
             assert_eq!(lower_gsql(&sql, &snapshot, &policy).unwrap_err().code, NyCode::MaskedExpression);

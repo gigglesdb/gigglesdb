@@ -263,7 +263,10 @@ Spanner SQL accepts a checked subset of optimizer hints (`@{...}` in native
 GoogleSQL, `/*@ ... */` in Spanner PostgreSQL). `FORCE_INDEX` permits `_BASE_TABLE`
 or an ordinary index whose complete key is explicitly shown; protected or unknown
 keys, MERGE_JOIN, and ordering optimizations are refused. Lock hints require write
-admission. Accepted hint bytes are forwarded unchanged. See [SQL support](site/docs/sql.html#spanner-hints)
+admission. Accepted hint bytes are forwarded unchanged. Every PostgreSQL-wire route
+refuses `/*+ ... */` optimizer comments (including pg_hint_plan hints) anywhere in
+a statement with NY004. Plain PostgreSQL routes also refuse `/*@ ... */` hints;
+ordinary comments remain accepted. See [SQL support](site/docs/sql.html#spanner-hints)
 and the [pre-existing ordering residual](site/docs/limitations.html#spanner-ordering).
 
 Native GoogleSQL supports SELECT over a fixed names-only INFORMATION_SCHEMA
