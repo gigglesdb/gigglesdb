@@ -108,6 +108,8 @@ pub(crate) struct Hub {
     file_owners: RwLock<Vec<String>>,
     route_owners: RwLock<std::collections::BTreeMap<String, Owner>>,
     pending_membership: Mutex<std::collections::BTreeMap<String, MembershipChange>>,
+    /// Policy warnings last printed for each route, so refreshes print only changes.
+    warnings: Mutex<PrintedWarnings>,
     #[cfg(test)]
     reset_callback: RwLock<Option<ResetCallback>>,
     watch_ms: Option<u64>,
@@ -129,6 +131,35 @@ struct FollowerHead {
 #[cfg(feature = "kubernetes")]
 fn stamp_number(stamp: &str) -> Option<u64> {
     stamp.strip_prefix("rev-")?.split('-').next()?.parse().ok()
+}
+/// Warning sets already printed, by route.
+#[derive(Default)]
+struct PrintedWarnings {
+    by_route: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Every line printed, for tests.
+    #[cfg(test)]
+    emitted: Vec<String>,
+}
+impl PrintedWarnings {
+    /// Lines to print for a route's current warnings: at its first compile all
+    /// of them, later only warnings not in the previously printed set, plus one
+    /// line counting warnings that no longer apply.
+    fn changes(&mut self, route: &str, warnings: impl IntoIterator<Item = String>) -> Vec<String> {
+        let current: std::collections::BTreeSet<String> = warnings.into_iter().collect();
+        let previous = self.by_route.get(route);
+        let mut lines: Vec<String> = current.iter()
+            .filter(|w| previous.is_none_or(|p| !p.contains(*w)))
+            .map(|w| format!("serve: policy warning: {w}"))
+            .collect();
+        let cleared = previous.map_or(0, |p| p.difference(&current).count());
+        if cleared > 0 {
+            lines.push(format!("serve: policy warnings: route {route}: {cleared} earlier warning(s) no longer apply"));
+        }
+        self.by_route.insert(route.to_owned(), current);
+        #[cfg(test)]
+        self.emitted.extend(lines.iter().cloned());
+        lines
+    }
 }
 #[cfg(test)]
 type ResetCallback = Arc<dyn Fn(&MembershipChange, &Policy) -> Result<usize, String> + Send + Sync>;
@@ -690,6 +721,7 @@ impl Hub {
             route_owners: RwLock::new(Default::default()),
             file_owners: RwLock::new(Vec::new()),
             pending_membership: Mutex::new(Default::default()),
+            warnings: Mutex::new(Default::default()),
             #[cfg(test)]
             reset_callback: RwLock::new(Some(Arc::new(|_, _| Ok(0)))) ,
             watch_ms,
@@ -893,7 +925,7 @@ impl Hub {
             let mut policy = crate::policy::validate::served_dependents(doc, snapshot, &records).map_err(crate::serve::errors)?;
             policy.retired_domains = route_snapshot.map(|r| r.retired.iter().cloned().collect()).unwrap_or_default();
             let warnings = warnings.into_iter().chain(crate::policy::validate::constraint_warnings(&policy, snapshot));
-            for warning in warnings { eprintln!("serve: policy warning: {}", warning.message.replace(['\r', '\n'], " ")); }
+            self.print_warnings(route, warnings);
             return Ok((Arc::new(policy), None));
         }
         let store = self.store.read().map_err(|_| CompileError::binding("policy bindings unavailable"))?;
@@ -928,9 +960,7 @@ impl Hub {
             policy.retired_domains = bindings::load_retired(store.as_ref(), route).map_err(CompileError::binding)?;
         }
         let warnings = warnings.into_iter().chain(crate::policy::validate::constraint_warnings(&policy, snapshot));
-        for warning in warnings {
-            eprintln!("serve: policy warning: {}", warning.message.replace(['\r', '\n'], " "));
-        }
+        self.print_warnings(route, warnings);
         if let Some(store) = store.as_ref()
             && let Some(owed) = bindings::load_reset(store.as_ref(), route).map_err(CompileError::binding)? {
             self.pending_membership.lock().map_err(|_| CompileError::binding("policy bindings unavailable"))?
@@ -939,6 +969,15 @@ impl Hub {
         let change = self.pending_membership.lock().map_err(|_| CompileError::binding("policy bindings unavailable"))?
             .get(route.as_str()).cloned();
         Ok((Arc::new(policy), change))
+    }
+
+    /// Print a route's policy warnings once: all at its first compile, then
+    /// only when the set changes (new warnings, and a count of cleared ones),
+    /// so periodic catalog refreshes do not repeat them.
+    fn print_warnings(&self, route: &RouteId, warnings: impl IntoIterator<Item = crate::policy::validate::PolicyWarning>) {
+        let warnings = warnings.into_iter().map(|w| w.message.replace(['\r', '\n'], " "));
+        let mut printed = self.warnings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for line in printed.changes(route.as_str(), warnings) { eprintln!("{line}"); }
     }
 
     fn reset_membership(&self, change: Option<&MembershipChange>, old: &Policy, follower: bool) -> Result<(), String> {
@@ -1536,6 +1575,7 @@ pub(crate) mod tests {
             route_owners: RwLock::new(Default::default()),
             file_owners: RwLock::new(Vec::new()),
             pending_membership: Mutex::new(Default::default()),
+            warnings: Mutex::new(Default::default()),
             #[cfg(test)]
             reset_callback: RwLock::new(Some(Arc::new(|_, _| Ok(0)))) ,
             watch_ms: None,
@@ -3152,6 +3192,56 @@ pub(crate) mod tests {
         h.state.lock().unwrap().units[0].revisions.write().unwrap().policy = "interrupted".into();
         assert_eq!(h.apply_policy(&route, "admin", masked_toml(), 1, &fingerprint, Some("apply".into())).unwrap(), applied);
         assert_eq!(ctx.fence.epoch(), initial + 2);
+    }
+
+    #[test]
+    fn policy_warnings_print_once_and_then_only_changes() {
+        let files = Files::new();
+        let masked = |columns: &[&str]| {
+            let mut toml = "snapshot_max_age_ms=60000\n[readlog]\nsink='stdout'\n".to_owned();
+            for column in columns { toml += &format!("[[column]]\ntable='public.customers'\nname='{column}'\nmasked=true\n"); }
+            toml
+        };
+        std::fs::write(&files.a, masked(&["email", "code"])).unwrap();
+        let h = Hub::new(&[(id("postgres"), files.a.clone())], None, Default::default()).unwrap();
+        let unique = |column: &str| crate::schema::ConstraintCoverage {
+            schema: "public".into(), table: "customers".into(), kind: crate::schema::ConstraintKind::Unique,
+            name: format!("customers_{column}_key"), columns: vec![column.into()], other: vec![], inexact: false, nulls_equal: false, paired: false,
+        };
+        let catalog = |columns: &[&str]| {
+            let mut snapshot = customers(&[("email", 1), ("code", 2)]);
+            snapshot.constraints = columns.iter().map(|c| unique(c)).collect();
+            snapshot
+        };
+        let emitted = |h: &Hub| std::mem::take(&mut h.warnings.lock().unwrap().emitted);
+        let route = || test_route("postgres", empty_snapshot());
+        // Startup prints every warning once.
+        h.register(test_route("postgres", catalog(&["email"]))).unwrap();
+        let first = emitted(&h);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].starts_with("serve: policy warning: masked column public.customers.email is covered by unique constraint customers_email_key"), "{first:?}");
+        // Refreshing twice with the same policy and catalog prints nothing.
+        h.refresh(&route(), catalog(&["email"])).unwrap();
+        h.refresh(&route(), catalog(&["email"])).unwrap();
+        assert_eq!(emitted(&h), Vec::<String>::new());
+        // A catalog change that adds a warning prints only the new one.
+        h.refresh(&route(), catalog(&["email", "code"])).unwrap();
+        let added = emitted(&h);
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(added[0].contains("public.customers.code is covered by unique constraint customers_code_key"), "{added:?}");
+        h.refresh(&route(), catalog(&["email", "code"])).unwrap();
+        assert_eq!(emitted(&h), Vec::<String>::new());
+        // A new policy that no longer masks one column only counts the cleared warning.
+        let doc = parse(&files.a, masked(&["email"]).as_bytes(), &Default::default()).unwrap();
+        h.apply(0, Ok(doc), Some("R2".into())).unwrap();
+        assert_eq!(emitted(&h), vec!["serve: policy warnings: route postgres: 1 earlier warning(s) no longer apply".to_owned()]);
+        h.refresh(&route(), catalog(&["email", "code"])).unwrap();
+        assert_eq!(emitted(&h), Vec::<String>::new());
+        // Warnings are kept per route: another route prints its own at startup.
+        let other = Hub::new(&[(id("postgres"), files.a.clone()), (id("spanner"), files.a.clone())], None, Default::default()).unwrap();
+        other.register(test_route("postgres", catalog(&["email"]))).unwrap();
+        other.register(test_route("spanner", catalog(&["email"]))).unwrap();
+        assert_eq!(emitted(&other).len(), 2);
     }
 
     #[test]
