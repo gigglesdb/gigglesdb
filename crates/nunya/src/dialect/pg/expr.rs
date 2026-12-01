@@ -73,6 +73,8 @@ pub(super) struct Expr {
     pub source: Option<ColumnRef>,
     /// The known database column type.
     pub ty: Option<ColumnType>,
+    /// An unmodified cast on a direct token input, checked against its target.
+    token_cast: Option<ColumnType>,
     /// All sensitive underlying column inputs.
     pub inputs: Vec<(ColumnRef, Label)>,
     /// Parameter occurrences not consumed as direct blind counterparts.
@@ -88,6 +90,7 @@ impl Expr {
             value,
             source: None,
             ty: None,
+            token_cast: None,
             inputs: vec![],
             params: vec![],
             bare: false,
@@ -107,10 +110,23 @@ impl Expr {
             value,
             source: o.source,
             ty: o.ty,
+            token_cast: None,
             inputs: o.inputs,
             params: vec![],
             bare: true,
         }
+    }
+    /// Preserve a direct token source only when its cast matches the column.
+    pub(super) fn token_value(&self, target: Option<&ColumnType>) -> ValueSource {
+        if let Some(cast) = &self.token_cast
+            && target.is_none_or(|ty| {
+                ty != cast
+                    && !(ty.is_textual() && matches!(cast, ColumnType::Text | ColumnType::Varchar(None)))
+            })
+        {
+            return ValueSource::Computed(Label::Plain);
+        }
+        self.value.clone()
     }
 }
 impl State<'_> {
@@ -243,6 +259,34 @@ impl State<'_> {
                     e.label = Label::Tainted;
                     e.value = ValueSource::Computed(Label::Tainted);
                 }
+                if matches!(e.value, ValueSource::Param(_) | ValueSource::Literal { .. }) {
+                    // Detokenization happens before PostgreSQL applies this
+                    // cast. Modifiers and conversions must not change the
+                    // decrypted value's equality or stored representation.
+                    let cast = if t.typmods.is_empty() && t.array_bounds.is_empty() {
+                        match name {
+                            "text" => Some(ColumnType::Text),
+                            "varchar" => Some(ColumnType::Varchar(None)),
+                            "int2" => Some(ColumnType::Int2),
+                            "int4" => Some(ColumnType::Int4),
+                            "int8" => Some(ColumnType::Int8),
+                            "uuid" => Some(ColumnType::Uuid),
+                            "date" => Some(ColumnType::Date),
+                            "timestamp" => Some(ColumnType::Timestamp),
+                            "timestamptz" => Some(ColumnType::Timestamptz),
+                            "bool" => Some(ColumnType::Bool),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if cast.is_none()
+                        || e.token_cast.as_ref().is_some_and(|inner| Some(inner) != cast.as_ref())
+                    {
+                        e.value = ValueSource::Computed(Label::Plain);
+                    }
+                    e.token_cast = cast;
+                }
                 if e.label == Label::Plain
                     && !matches!(
                         e.value,
@@ -355,16 +399,10 @@ impl State<'_> {
                     }
                     for i in 0..2 {
                         if args[i].bare && args[i].label != Label::Plain {
-                            self.record(
-                                &args[i],
-                                UseKind::Equality {
-                                    other: args[1 - i].value.clone(),
-                                },
-                                context,
-                            );
-                            if matches!(args[i].label, Label::Blind(_))
-                                && matches!(args[1 - i].value, ValueSource::Param(_))
-                            {
+                            let other = args[1 - i].token_value(args[i].ty.as_ref());
+                            let param = matches!(other, ValueSource::Param(_));
+                            self.record(&args[i], UseKind::Equality { other }, context);
+                            if matches!(args[i].label, Label::Blind(_)) && param {
                                 args[1 - i].params.clear();
                             }
                         } else if args[i].label != Label::Plain {
@@ -380,17 +418,9 @@ impl State<'_> {
                     && !matches!(args[0].value, ValueSource::JsonLeaf(_))
                 {
                     for i in 1..args.len() {
-                        if matches!(
-                            args[i].value,
-                            ValueSource::Param(_) | ValueSource::Literal { .. }
-                        ) {
-                            self.record(
-                                &args[0],
-                                UseKind::Equality {
-                                    other: args[i].value.clone(),
-                                },
-                                context,
-                            );
+                        let other = args[i].token_value(args[0].ty.as_ref());
+                        if matches!(other, ValueSource::Param(_) | ValueSource::Literal { .. }) {
+                            self.record(&args[0], UseKind::Equality { other }, context);
                             args[i].params.clear();
                         } else {
                             self.record(&args[0], UseKind::Comparison, context);
@@ -786,6 +816,7 @@ impl State<'_> {
                     value: ValueSource::Computed(first.label.clone()),
                     source: first.source.clone(),
                     ty: first.ty.clone(),
+                    token_cast: None,
                     inputs: args.into_iter().flat_map(|e| e.inputs).collect(),
                     params: vec![],
                     bare: false,

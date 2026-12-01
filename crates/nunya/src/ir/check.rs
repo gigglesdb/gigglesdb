@@ -55,11 +55,22 @@ fn blind(
             domain: domain.clone(),
             ty: ColumnType::Array(Box::new(ty)),
         }),
-        ValueSource::Literal { span, .. } => inputs.push(InputRewrite::DecryptLiteral {
-            span: span.clone(),
-            domain: domain.clone(),
-            ty,
-        }),
+        ValueSource::Literal { span, .. } => {
+            // These permutations have no token marker: a pasted plaintext UUID
+            // or date would silently decode as another value. Require a token
+            // bind parameter, including when a literal has an explicit cast.
+            if matches!(
+                ty,
+                ColumnType::Uuid | ColumnType::Date | ColumnType::Timestamp | ColumnType::Timestamptz
+            ) {
+                return Err(refusal(NyCode::BlindOperation));
+            }
+            inputs.push(InputRewrite::DecryptLiteral {
+                span: span.clone(),
+                domain: domain.clone(),
+                ty,
+            });
+        }
         ValueSource::JsonLeaf(other) | ValueSource::Column {
             label: Label::Blind(other),
             ..

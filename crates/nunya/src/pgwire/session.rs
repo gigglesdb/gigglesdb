@@ -3381,6 +3381,112 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn blind_cast_literal_guesses_refused_before_forwarding() {
+        for (ty, value) in [
+            (
+                ColumnType::Uuid,
+                "'00000000-0000-0000-0000-000000000001'::uuid",
+            ),
+            (ColumnType::Date, "DATE '2024-01-01'"),
+            (
+                ColumnType::Timestamptz,
+                "CAST('2024-01-01 00:00:00+00' AS timestamptz)",
+            ),
+        ] {
+            let f = Fixture::new();
+            let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+            snapshot.relations[0].columns[0].ty = ty;
+            *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+            let sql = format!("SELECT count(*) FROM items WHERE value = {value}");
+            for message in [
+                Frontend::Query(sql.clone()),
+                Frontend::Parse {
+                    name: "s".into(),
+                    query: sql.clone(),
+                    param_types: vec![],
+                },
+            ] {
+                let out = f.session().frontend(message);
+                assert_eq!(code(&out), "NY002", "{sql}");
+                assert!(out.upstream.is_empty(), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn blind_cast_valid_token_parameters_detokenize_text_and_binary() {
+        for (ty, name, plain) in [
+            (ColumnType::Uuid, "uuid", SqlValue::Uuid([1; 16])),
+            (ColumnType::Date, "date", SqlValue::Date(8766)),
+            (
+                ColumnType::Timestamp,
+                "timestamp",
+                SqlValue::Timestamp(757_382_400_123_456),
+            ),
+            (
+                ColumnType::Timestamptz,
+                "timestamptz",
+                SqlValue::Timestamptz(757_382_400_123_456),
+            ),
+            (
+                ColumnType::Text,
+                "text",
+                SqlValue::Text("private@example.test".into()),
+            ),
+        ] {
+            let f = Fixture::new();
+            let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+            snapshot.relations[0].columns[0].ty = ty.clone();
+            *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+            for format in [0, 1] {
+                for declared in [0, ty.pg_oid().unwrap()] {
+                    let mut session = f.session();
+                    let token = f
+                        .ctx
+                        .codec
+                        .encode(
+                            &session.keys,
+                            &DomainName("secret".into()),
+                            &ty,
+                            None,
+                            &plain,
+                        )
+                        .unwrap();
+                    let encode = |v: &SqlValue| {
+                        if format == 0 {
+                            values::encode_text(v).unwrap()
+                        } else {
+                            values::encode_binary(&ty, v).unwrap()
+                        }
+                    };
+                    let out = session.frontend(Frontend::Parse {
+                        name: "s".into(),
+                        query: format!("SELECT count(*) FROM items WHERE value = $1::{name}"),
+                        param_types: vec![declared],
+                    });
+                    assert!(
+                        matches!(out.upstream.as_slice(), [Frontend::Parse { .. }]),
+                        "{name}"
+                    );
+                    session.backend(Backend::ParseComplete);
+                    let out = session.frontend(Frontend::Bind {
+                        portal: "p".into(),
+                        statement: "s".into(),
+                        param_formats: vec![format],
+                        params: vec![Some(encode(&token))],
+                        result_formats: vec![],
+                    });
+                    assert!(
+                        matches!(out.upstream.as_slice(), [Frontend::Bind { params, .. }]
+                        if params[0] == Some(encode(&plain))),
+                        "{name} format={format} declared={declared}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn numeric_literal_splice_with_real_lowering() {
         let f = Fixture::new();
         let session = f.session();

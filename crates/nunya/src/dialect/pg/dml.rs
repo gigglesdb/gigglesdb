@@ -106,12 +106,17 @@ impl State<'_> {
             }
         } else {
             let e = self.expression(n, scope, &context)?;
+            let value = if matches!(column.label, Label::Blind(_)) {
+                e.token_value(column.ty.as_ref())
+            } else {
+                e.value.clone()
+            };
             if !(matches!(column.label, Label::Blind(_))
-                && matches!(e.value, ValueSource::Param(_)))
+                && matches!(value, ValueSource::Param(_)))
             {
                 self.plain.extend(e.params.iter().copied());
             }
-            e.value
+            value
         };
         self.statement.writes.push(WriteTarget {
             replaces: context == Context::SetClause,

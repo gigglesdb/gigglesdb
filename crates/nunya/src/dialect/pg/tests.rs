@@ -209,6 +209,185 @@ fn case12_occurrence_sensitive_params() {
             .is_empty()
     );
 }
+
+#[test]
+fn blind_cast_literals_refuse_uuid_and_temporal_guesses() {
+    for (ty, name, literal) in [
+        (
+            ColumnType::Uuid,
+            "uuid",
+            "00000000-0000-0000-0000-000000000001",
+        ),
+        (ColumnType::Date, "date", "2024-01-01"),
+        (ColumnType::Timestamp, "timestamp", "2024-01-01 00:00:00"),
+        (
+            ColumnType::Timestamptz,
+            "timestamptz",
+            "2024-01-01 00:00:00+00",
+        ),
+    ] {
+        let (mut snapshot, policy) = fixture();
+        snapshot.relations[0].columns[1].ty = ty;
+        for value in [
+            format!("'{literal}'"),
+            format!("'{literal}'::{name}"),
+            format!("CAST('{literal}' AS {name})"),
+            format!("{name} '{literal}'"),
+            format!("'{literal}'::text::{name}"),
+        ] {
+            for sql in [
+                format!("SELECT id FROM customers WHERE email = {value}"),
+                format!("SELECT id FROM customers WHERE {value} = email"),
+                format!("SELECT id FROM customers WHERE email IN ({value})"),
+                format!("UPDATE customers SET email = {value}"),
+                format!("INSERT INTO customers (email) VALUES ({value})"),
+            ] {
+                let statement = PgLowering
+                    .lower(&sql, &snapshot, &policy, &[])
+                    .unwrap()
+                    .remove(0);
+                assert_eq!(
+                    crate::ir::check::check(&statement, &policy, &snapshot)
+                        .unwrap_err()
+                        .code,
+                    NyCode::BlindOperation,
+                    "{sql}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn blind_cast_parameters_reject_conversion_and_modifiers() {
+    for (ty, values) in [
+        (
+            ColumnType::Uuid,
+            vec!["$1::text", "$1::numeric", "$1::uuid[]", "$1::text::uuid"],
+        ),
+        (ColumnType::Date, vec!["$1::timestamp", "$1::text::date"]),
+        (
+            ColumnType::Timestamptz,
+            vec![
+                "$1::timestamp",
+                "$1::timestamptz(0)",
+                "$1::timestamptz(6)",
+                "$1::text::timestamptz",
+            ],
+        ),
+        (
+            ColumnType::Text,
+            vec!["$1::numeric", "$1::varchar(3)", "$1::text[]"],
+        ),
+    ] {
+        let (mut snapshot, policy) = fixture();
+        snapshot.relations[0].columns[1].ty = ty;
+        for value in values {
+            for sql in [
+                format!("SELECT id FROM customers WHERE email = {value}"),
+                format!("SELECT id FROM customers WHERE {value} = email"),
+                format!("SELECT id FROM customers WHERE email IN ({value})"),
+                format!("UPDATE customers SET email = {value}"),
+            ] {
+                let statement = PgLowering
+                    .lower(&sql, &snapshot, &policy, &[])
+                    .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+                    .remove(0);
+                assert_eq!(
+                    crate::ir::check::check(&statement, &policy, &snapshot)
+                        .unwrap_err()
+                        .code,
+                    NyCode::BlindOperation,
+                    "{sql}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn blind_cast_parameters_preserve_exact_token_rewrites() {
+    for (ty, name) in [
+        (ColumnType::Uuid, "uuid"),
+        (ColumnType::Date, "date"),
+        (ColumnType::Timestamp, "timestamp"),
+        (ColumnType::Timestamptz, "timestamptz"),
+        (ColumnType::Text, "text"),
+        (ColumnType::Varchar(None), "varchar"),
+        (ColumnType::Varchar(Some(50)), "text"),
+    ] {
+        let (mut snapshot, policy) = fixture();
+        snapshot.relations[0].columns[1].ty = ty.clone();
+        for value in [
+            "$1".to_owned(),
+            format!("$1::{name}"),
+            format!("CAST($1 AS pg_catalog.{name})"),
+        ] {
+            for sql in [
+                format!("SELECT id FROM customers WHERE email = {value}"),
+                format!("UPDATE customers SET email = {value}"),
+            ] {
+                let statement = PgLowering
+                    .lower(&sql, &snapshot, &policy, &[])
+                    .unwrap()
+                    .remove(0);
+                let plan = crate::ir::check::check(&statement, &policy, &snapshot).unwrap();
+                assert_eq!(
+                    plan.inputs,
+                    vec![InputRewrite::DecryptParam {
+                        index: 1,
+                        domain: DomainName("email".into()),
+                        ty: ty.clone()
+                    }],
+                    "{sql}"
+                );
+                assert!(statement.plain_params.is_empty(), "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn blind_cast_numeric_citext_and_enum_stay_unsupported() {
+    for (ty, message) in [
+        (
+            ColumnType::Numeric,
+            "type not supported for blind columns yet",
+        ),
+        (
+            ColumnType::Other("citext".into()),
+            "type not supported for blind columns yet",
+        ),
+        (ColumnType::Enum("status".into()), "mask it instead"),
+    ] {
+        let (mut snapshot, policy) = fixture();
+        snapshot.relations[0].columns[1].ty = ty;
+        let errors = crate::policy::validate::validate(&policy, &snapshot).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message == format!("column public.customers.email: {message}"))
+        );
+    }
+    let (snapshot, policy) = fixture();
+    for value in [
+        "$1::citext",
+        "'value'::citext",
+        "$1::public.status",
+        "'value'::public.status",
+        "$1::char",
+    ] {
+        let sql = format!("SELECT id FROM customers WHERE email = {value}");
+        assert_eq!(
+            PgLowering
+                .lower(&sql, &snapshot, &policy, &[])
+                .unwrap_err()
+                .code,
+            NyCode::NotAnalysable
+        );
+    }
+}
+
 #[test]
 fn refused_shapes() {
     let (s, p) = fixture();
@@ -839,7 +1018,9 @@ fn tokenize_never_inside_relational_layers() {
 #[test]
 fn builtin_cast_modifiers_and_patterns() {
     let s = lower("SELECT id FROM customers WHERE email = $1::varchar(20)");
-    assert!(s.plain_params.is_empty());
+    assert_eq!(s.plain_params, vec![1]);
+    let (snapshot, policy) = fixture();
+    assert_eq!(crate::ir::check::check(&s, &policy, &snapshot).unwrap_err().code, NyCode::BlindOperation);
     let s = lower("SELECT ARRAY[1,2]::int4[]");
     assert_eq!(s.outputs[0].label, Label::Plain);
     for predicate in [
