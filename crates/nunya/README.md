@@ -254,3 +254,5 @@ The database still needs the full resource path above. Agent listeners default t
 plaintext when they all bind to loopback and `[tls]` is absent.
 
 GoogleSQL IN UNNEST(@values) and IN UNNEST([@a, @b]), including NOT IN, use element-wise token equality for blind columns; plaintext, mixed-domain tokens, masked inputs, and UNNEST of columns or subqueries remain refused. PostgreSQL/PGAdapter IN lists are supported; blind = ANY(array_parameter) remains refused because its wire codec does not decode token arrays.
+
+GoogleSQL also analyses GET_NEXT_SEQUENCE_VALUE(SEQUENCE sequence_name), TO_JSON_STRING, ARRAY_LENGTH, COUNTIF, TIMESTAMP_ADD/SUB and OFFSET/SAFE_OFFSET/ORDINAL/SAFE_ORDINAL subscripts. Transformations require plain inputs. COUNTIF conditions use WHERE rules. JSON_QUERY_ARRAY projections use the same JSON path filtering as JSON_QUERY; protected arrays cannot be measured or ordered. The mutation sentinel spanner.commit_timestamp() is server-generated only for TIMESTAMP columns.

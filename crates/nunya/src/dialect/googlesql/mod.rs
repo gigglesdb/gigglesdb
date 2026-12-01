@@ -12,7 +12,7 @@ use sqlparser::{
     dialect::BigQueryDialect,
     keywords::Keyword,
     parser::Parser,
-    tokenizer::{Token, Tokenizer, Word},
+    tokenizer::{Token, TokenWithSpan, Tokenizer, Word},
 };
 use std::collections::{BTreeMap, BTreeSet};
 mod expr;
@@ -56,10 +56,12 @@ struct State<'a> {
     depth: usize,
     view_depth: usize,
     sql_has_backslash: bool,
+    sequence_calls: BTreeSet<(u64, u64)>,
 }
 // sqlparser understands RETURNING. Adapt Spanner's clause for analysis only;
 // the proxy still forwards the original SQL and its original parameter names.
-fn parse_then_return(tokens: &[Token]) -> Option<Vec<a::Statement>> {
+fn parse_then_return(located: &[TokenWithSpan]) -> Option<Vec<a::Statement>> {
+    let tokens = located.iter().map(|t| t.token.clone()).collect::<Vec<_>>();
     let Token::Word(first) = tokens.first()? else {
         return None;
     };
@@ -97,10 +99,10 @@ fn parse_then_return(tokens: &[Token]) -> Option<Vec<a::Statement>> {
     if matches!(tokens.get(index + 2), Some(Token::Word(w)) if w.keyword == Keyword::WITH) {
         return None;
     }
-    let mut normalized = tokens.to_vec();
-    normalized.splice(index..index + 2, [Token::make_keyword("RETURNING")]);
+    let mut normalized = located.to_vec();
+    normalized.splice(index..index + 2, [TokenWithSpan { token: Token::make_keyword("RETURNING"), span: located[index].span }]);
     Parser::new(&BigQueryDialect {})
-        .with_tokens(normalized)
+        .with_tokens_with_locations(normalized)
         .parse_statements()
         .ok()
 }
@@ -114,30 +116,63 @@ fn has_returning(statement: &a::Statement) -> bool {
     }
 }
 
+// Remove only SEQUENCE in an exact built-in call, retaining byte offsets for
+// JSON rewrites. This analysis copy is never forwarded to Spanner.
+fn normalize_sequences(sql: &str) -> Result<(String, BTreeSet<(u64, u64)>)> {
+    let tokens = Tokenizer::new(&BigQueryDialect {}, sql)
+        .tokenize_with_location().map_err(|_| refuse())?
+        .into_iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect::<Vec<_>>();
+    let mut normalized = sql.to_owned();
+    let mut calls = BTreeSet::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if !matches!(&token.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("get_next_sequence_value"))
+            || i > 0 && matches!(tokens[i-1].token, Token::Period)
+            || !matches!(tokens.get(i+1).map(|t| &t.token), Some(Token::LParen))
+            || !matches!(tokens.get(i+2).map(|t| &t.token), Some(Token::Word(w)) if w.keyword == Keyword::SEQUENCE)
+        { continue; }
+        let mut j = i + 3;
+        loop {
+            if !matches!(tokens.get(j).map(|t| &t.token), Some(Token::Word(w)) if w.quote_style.is_some() || w.keyword == Keyword::NoKeyword) {
+                return Err(refuse());
+            }
+            j += 1;
+            if !matches!(tokens.get(j).map(|t| &t.token), Some(Token::Period)) { break; }
+            j += 1;
+        }
+        if !matches!(tokens.get(j).map(|t| &t.token), Some(Token::RParen)) { return Err(refuse()); }
+        let start = json_extract::offset(sql, tokens[i+2].span.start)?;
+        let end = json_extract::offset(sql, tokens[i+2].span.end)?;
+        normalized.replace_range(start..end, &" ".repeat(end-start));
+        calls.insert((token.span.start.line, token.span.start.column));
+    }
+    Ok((normalized, calls))
+}
+
 /// Lower exactly one GoogleSQL statement, returning parameter names in textual occurrence order.
 pub fn lower_gsql(
     sql: &str,
     snapshot: &Snapshot,
     policy: &Policy,
 ) -> Result<(ResolvedStatement, Vec<String>)> {
-    let (parsed, then_return) = match Parser::parse_sql(&BigQueryDialect {}, sql) {
+    let (analysis_sql, sequence_calls) = normalize_sequences(sql)?;
+    let (parsed, then_return) = match Parser::parse_sql(&BigQueryDialect {}, &analysis_sql) {
         Ok(parsed) => (parsed, false),
         Err(_) => {
-            let mut tokens = Tokenizer::new(&BigQueryDialect {}, sql)
-                .tokenize()
+            let mut tokens = Tokenizer::new(&BigQueryDialect {}, &analysis_sql)
+                .tokenize_with_location()
                 .map_err(|_| refuse())?;
-            tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
-            while matches!(tokens.last(), Some(Token::SemiColon)) {
+            tokens.retain(|token| !matches!(token.token, Token::Whitespace(_)));
+            while matches!(tokens.last().map(|t| &t.token), Some(Token::SemiColon)) {
                 tokens.pop();
             }
-            if tokens.iter().any(|token| matches!(token, Token::SemiColon)) {
+            if tokens.iter().any(|token| matches!(token.token, Token::SemiColon)) {
                 return Err(refuse());
             }
             if let Some(parsed) = parse_then_return(&tokens) {
                 (parsed, true)
             } else {
                 // Classifying unparsable Spanner DDL/DCL as refused never accepts input.
-                match tokens.first() {
+                match tokens.first().map(|t| &t.token) {
                     Some(Token::Word(word))
                         if matches!(
                             word.keyword,
@@ -224,6 +259,7 @@ pub fn lower_gsql(
         depth: 0,
         view_depth: 0,
         sql_has_backslash: sql.contains('\\'),
+        sequence_calls,
     };
     s.statement(&parsed[0])?;
     if !s.json_outputs.is_empty() || !s.json_inputs.is_empty() {

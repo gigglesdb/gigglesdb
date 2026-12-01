@@ -293,7 +293,7 @@ impl State<'_> {
                 a::SelectItem::UnnamedExpr(e) | a::SelectItem::ExprWithAlias { expr: e, .. } => {
                     let name = match item {
                         a::SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
-                        a::SelectItem::UnnamedExpr(a::Expr::Function(f)) if f.name.0.len() == 1 && matches!(f.name.0[0].value.to_ascii_lowercase().as_str(), "json_value" | "json_query") => String::new(),
+                        a::SelectItem::UnnamedExpr(a::Expr::Function(f)) if f.name.0.len() == 1 && matches!(f.name.0[0].value.to_ascii_lowercase().as_str(), "json_value" | "json_query" | "json_query_array") => String::new(),
                         a::SelectItem::UnnamedExpr(a::Expr::Identifier(i)) => i.value.clone(),
                         a::SelectItem::UnnamedExpr(a::Expr::CompoundIdentifier(ids)) => {
                             ids.last().ok_or_else(refuse)?.value.clone()

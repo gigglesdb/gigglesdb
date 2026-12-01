@@ -1066,6 +1066,8 @@ mod generators {
             "INSERT INTO api_keys (id, secret, note) VALUES (@id, GENERATE_UUID(), @note) THEN RETURN id",
             "INSERT INTO vault (code, body) VALUES (generate_uuid(), 'x') THEN RETURN body",
             "INSERT INTO api_keys (id, secret) VALUES (1, PENDING_COMMIT_TIMESTAMP())",
+            "INSERT INTO vault (code, body) VALUES (GET_NEXT_SEQUENCE_VALUE(SEQUENCE vault_seq), 'x')",
+            "INSERT INTO vault (code, body) VALUES (GET_NEXT_SEQUENCE_VALUE(SEQUENCE vault_seq), 'x') THEN RETURN body",
         ] {
             gsql(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
         }
@@ -1088,20 +1090,14 @@ mod generators {
                 .contains("referenced by foreign key")
         );
         refused(gsql("INSERT INTO coupons (id, code) VALUES (1, GENERATE_UUID())"), NyCode::BlindOperation, "blind");
-        // GET_NEXT_SEQUENCE_VALUE(SEQUENCE s) is outside the parsed GoogleSQL
-        // subset, and PENDING_COMMIT_TIMESTAMP with arguments is no generator.
-        for sql in [
-            "INSERT INTO vault (code, body) VALUES (GET_NEXT_SEQUENCE_VALUE(SEQUENCE vault_seq), 'x')",
-            "INSERT INTO vault (code, body) VALUES (PENDING_COMMIT_TIMESTAMP(@p), 'x')",
-        ] {
-            refused(gsql(sql), NyCode::NotAnalysable, sql);
-        }
+        // PENDING_COMMIT_TIMESTAMP with arguments is no generator.
+        let sql = "INSERT INTO vault (code, body) VALUES (PENDING_COMMIT_TIMESTAMP(@p), 'x')";
+        refused(gsql(sql), NyCode::NotAnalysable, sql);
     }
 
     #[test]
     fn mutations_carry_values_not_generators() {
-        // A mutation cell is a value; Spanner's commit-timestamp placeholder
-        // string is a caller-written value like any other.
+        // A non-TIMESTAMP cell carries the placeholder as caller-written text.
         refused(
             mutate(mutation::Operation::Insert(write(
                 "api_keys",

@@ -907,3 +907,76 @@ fn unnest_membership_matches_scalar_tokens() {
         assert!(crate::ir::check::check(&stmt, &policy, &snapshot).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn server_sequence_generator_is_narrow_and_shadowable() {
+    let (mut snapshot, policy) = fixture();
+    for sequence in ["seq", "store.seq", "`sequence-name`"] {
+        let sql = format!("INSERT INTO Notes (Id, Body) VALUES (GET_NEXT_SEQUENCE_VALUE(SEQUENCE {sequence}), 'entry')");
+        let (stmt, _) = lower_gsql(&sql, &snapshot, &policy).unwrap();
+        assert_eq!(stmt.writes[0].value, ValueSource::Generated);
+        assert!(stmt.canonical_sql.is_none());
+        crate::ir::check::check(&stmt, &policy, &snapshot).unwrap();
+    }
+    for sql in [
+        "SELECT GET_NEXT_SEQUENCE_VALUE('seq')",
+        "SELECT GET_NEXT_SEQUENCE_VALUE(@seq)",
+        "SELECT GET_NEXT_SEQUENCE_VALUE(SEQUENCE @seq)",
+        "SELECT GET_NEXT_SEQUENCE_VALUE(SEQUENCE seq, 1)",
+        "SELECT store.GET_NEXT_SEQUENCE_VALUE(SEQUENCE seq)",
+        "SELECT GET_NEXT_SEQUENCE_VALUE(SEQUENCE seq) OVER ()",
+    ] { assert!(lower_gsql(sql, &snapshot, &policy).is_err(), "{sql}"); }
+    assert!(check_sql("INSERT INTO Outbox (ToAddress) VALUES (GET_NEXT_SEQUENCE_VALUE(SEQUENCE seq))").is_err());
+    snapshot.user_routines = vec!["get_next_sequence_value".into()];
+    assert!(lower_gsql("SELECT GET_NEXT_SEQUENCE_VALUE(SEQUENCE seq)", &snapshot, &policy).is_err());
+}
+
+#[test]
+fn added_functions_and_subscripts_preserve_plain_only_inputs() {
+    for expression in [
+        "TO_JSON_STRING(Id)", "TO_JSON_STRING(STRUCT(Id AS id))", "ARRAY_LENGTH([1, 2])",
+        "TIMESTAMP_SUB(TIMESTAMP '2026-01-01 00:00:00+00', INTERVAL 1 DAY)",
+        "TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL @days DAY)",
+        "COUNTIF(Id > 0)", "COUNTIF(Email = @token)", "COUNTIF(Email IN UNNEST(@tokens))",
+        "[1, 2][OFFSET(0)]", "[1, 2][SAFE_OFFSET(3)]",
+        "[1, 2][ORDINAL(1)]", "[1, 2][SAFE_ORDINAL(3)]",
+    ] {
+        let sql = format!("SELECT {expression} FROM Customers");
+        check_sql(&sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for (expression, code) in [
+        ("TO_JSON_STRING(Email)", NyCode::BlindOperation),
+        ("TO_JSON_STRING(Country)", NyCode::MaskedExpression),
+        ("ARRAY_LENGTH(Email)", NyCode::BlindOperation),
+        ("ARRAY_LENGTH(Country)", NyCode::MaskedExpression),
+        ("TIMESTAMP_SUB(Email, INTERVAL 1 DAY)", NyCode::BlindOperation),
+        ("TIMESTAMP_ADD(Country, INTERVAL 1 DAY)", NyCode::MaskedExpression),
+        ("TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL Email DAY)", NyCode::BlindOperation),
+        ("COUNTIF(Email > @token)", NyCode::BlindOperation),
+        ("COUNTIF(Country = 'guess')", NyCode::MaskedExpression),
+        ("[1, 2][OFFSET(Email)]", NyCode::BlindOperation),
+        ("[1, 2][SAFE_ORDINAL(Country)]", NyCode::MaskedExpression),
+        ("Email[OFFSET(0)]", NyCode::BlindOperation),
+        ("Country[ORDINAL(1)]", NyCode::MaskedExpression),
+    ] {
+        let sql = format!("SELECT {expression} FROM Customers");
+        assert_eq!(check_sql(&sql).unwrap_err().code, code, "{sql}");
+    }
+    for sql in [
+        "SELECT TO_JSON_STRING(c) FROM Customers c",
+        "SELECT TO_JSON_STRING(STRUCT(Email AS secret)) FROM Customers",
+        "SELECT OFFSET(1)",
+        "SELECT [1][OFFSET(DISTINCT 0)]",
+        "SELECT COUNTIF(DISTINCT Id > 0) FROM Customers",
+        "SELECT @token, COUNTIF(Email = @token) FROM Customers",
+    ] { assert!(check_sql(sql).is_err(), "{sql}"); }
+    let (mut snapshot, policy) = fixture();
+    for (name, expression) in [
+        ("to_json_string", "TO_JSON_STRING(Id)"), ("array_length", "ARRAY_LENGTH([1])"),
+        ("countif", "COUNTIF(Id > 0)"), ("timestamp_add", "TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY)"),
+        ("offset", "[1][OFFSET(0)]"),
+    ] {
+        snapshot.user_routines = vec![name.into()];
+        assert!(lower_gsql(&format!("SELECT {expression} FROM Customers"), &snapshot, &policy).is_err());
+    }
+}

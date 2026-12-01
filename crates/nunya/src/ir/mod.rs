@@ -282,6 +282,7 @@ pub struct ResolvedStatement {
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutputRewrite {
     /// Release an extracted JSON root through rebased path rules.
+    // Native JSON_QUERY_ARRAY uses Array(Json) as its base/output wire type.
     JsonExtract {
         /// Rebased rules and default mode.
         filter: crate::policy::JsonColumnFilter,

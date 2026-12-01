@@ -116,14 +116,15 @@ fn known_type(ty: &a::DataType) -> bool {
 }
 fn aggregate(name: &str) -> Option<bool> {
     match name {
-        "count" | "sum" | "avg" | "min" | "max" | "logical_and" | "logical_or" | "any_value"
+        "count" | "countif" | "sum" | "avg" | "min" | "max" | "logical_and" | "logical_or" | "any_value"
         | "array_agg" | "string_agg" => Some(true),
         "lower" | "upper" | "length" | "char_length" | "byte_length" | "substr" | "concat"
         | "trim" | "ltrim" | "rtrim" | "lpad" | "rpad" | "replace" | "starts_with"
         | "ends_with" | "strpos" | "abs" | "ceil" | "floor" | "round" | "mod" | "coalesce"
         | "ifnull" | "nullif" | "if" | "greatest" | "least" | "current_date"
         | "current_timestamp" | "date" | "timestamp" | "extract" | "date_trunc"
-        | "timestamp_trunc" | "format_date" | "format_timestamp" | "generate_uuid" => Some(false),
+        | "timestamp_trunc" | "format_date" | "format_timestamp" | "generate_uuid"
+        | "to_json_string" | "array_length" | "timestamp_sub" | "timestamp_add" => Some(false),
         _ => None,
     }
 }
@@ -175,6 +176,24 @@ impl State<'_> {
             self.record(e, kind.clone(), context)
         }
         Ok(combine(args, plain))
+    }
+    /// GoogleSQL's index wrappers are accepted only as array subscripts.
+    fn array_index(&mut self, n: &a::Expr, scope: &Scope, c: &Context) -> Result<Expr> {
+        if let a::Expr::Function(f) = n
+            && f.name.0.len() == 1
+            && matches!(f.name.0[0].value.to_ascii_lowercase().as_str(), "offset" | "safe_offset" | "ordinal" | "safe_ordinal")
+        {
+            if f.name.0[0].quote_style.is_some() || f.uses_odbc_syntax
+                || f.parameters != a::FunctionArguments::None || f.filter.is_some()
+                || f.null_treatment.is_some() || f.over.is_some() || !f.within_group.is_empty()
+                || self.snapshot.user_routines.iter().any(|n| n.eq_ignore_ascii_case(&f.name.0[0].value))
+            { return Err(refuse()); }
+            let a::FunctionArguments::List(args) = &f.args else { return Err(refuse()); };
+            let [a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(index))] = args.args.as_slice() else { return Err(refuse()); };
+            if args.duplicate_treatment.is_some() || !args.clauses.is_empty() { return Err(refuse()); }
+            return self.expression(index, scope, c);
+        }
+        self.expression(n, scope, c)
     }
     /// Membership uses scalar equality for each token counterpart.
     fn membership(
@@ -499,7 +518,25 @@ impl State<'_> {
                     e.value = ValueSource::Generated;
                     return Ok(e);
                 }
+                if name == "get_next_sequence_value"
+                    && self.view_depth == 0
+                    && self.sequence_calls.contains(&(f.name.0[0].span.start.line, f.name.0[0].span.start.column))
+                    && matches!(&f.args, a::FunctionArguments::List(l)
+                        if l.args.len() == 1 && l.clauses.is_empty() && l.duplicate_treatment.is_none())
+                    && !self.snapshot.user_routines.iter().any(|n| n.eq_ignore_ascii_case(&name))
+                {
+                    let mut e = Expr::plain();
+                    e.value = ValueSource::Generated;
+                    return Ok(e);
+                }
                 let agg = aggregate(&name).ok_or_else(refuse)?;
+                if name == "countif" {
+                    let a::FunctionArguments::List(l) = &f.args else { return Err(refuse()); };
+                    let [a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(condition))] = l.args.as_slice() else { return Err(refuse()); };
+                    if !l.clauses.is_empty() || l.duplicate_treatment.is_some() { return Err(refuse()); }
+                    let e = self.root(condition, scope, Context::Where, UseKind::Comparison)?;
+                    return self.call(vec![e], &name, UseKind::Aggregate { name: name.clone() }, c, true);
+                }
                 let mut es = vec![];
                 let mut distinct = false;
                 match &f.args {
@@ -536,6 +573,14 @@ impl State<'_> {
                                             }
                                             _ => return Err(refuse()),
                                         }
+                                    } else if index == 1 && matches!(name.as_str(), "timestamp_add" | "timestamp_sub") {
+                                        let X::Interval(interval) = e else { return Err(refuse()); };
+                                        if interval.leading_precision.is_some()
+                                            || interval.last_field.is_some()
+                                            || interval.fractional_seconds_precision.is_some()
+                                            || !interval.leading_field.as_ref().is_some_and(|part| matches!(part.to_string().as_str(), "MICROSECOND" | "MILLISECOND" | "SECOND" | "MINUTE" | "HOUR" | "DAY"))
+                                        { return Err(refuse()); }
+                                        es.push(self.expression(&interval.value, scope, c)?);
                                     } else {
                                         es.push(self.expression(e, scope, c)?)
                                     }
@@ -626,23 +671,17 @@ impl State<'_> {
             X::MapAccess { column, keys } => {
                 let mut es = vec![self.expression(column, scope, c)?];
                 for key in keys {
-                    es.push(self.expression(&key.key, scope, c)?)
+                    es.push(self.array_index(&key.key, scope, c)?)
                 }
-                if es.iter().any(|e| e.label != Label::Plain) {
-                    return Err(refuse());
-                }
-                Ok(combine(es, false))
+                self.call(es, "subscript", UseKind::Function { name: "subscript".into() }, c, false)
             }
             X::Subscript { expr, subscript } => {
                 let e = self.expression(expr, scope, c)?;
                 let index = match subscript.as_ref() {
-                    a::Subscript::Index { index } => self.expression(index, scope, c)?,
+                    a::Subscript::Index { index } => self.array_index(index, scope, c)?,
                     _ => return Err(refuse()),
                 };
-                if e.label != Label::Plain || index.label != Label::Plain {
-                    return Err(refuse());
-                }
-                Ok(combine(vec![e, index], false))
+                self.call(vec![e, index], "subscript", UseKind::Function { name: "subscript".into() }, c, false)
             }
             X::Trim {
                 expr,

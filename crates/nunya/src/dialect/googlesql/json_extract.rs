@@ -12,6 +12,7 @@ pub(super) struct Extract {
     treatment: Extraction,
     path: Vec<Step>,
     text: bool,
+    array: bool,
     /// Exact source boundaries of the original function call.
     pub(super) span: Span,
     query: String,
@@ -33,7 +34,7 @@ impl Extract {
     }
 }
 
-fn offset(sql: &str, location: sqlparser::tokenizer::Location) -> Result<usize> {
+pub(super) fn offset(sql: &str, location: sqlparser::tokenizer::Location) -> Result<usize> {
     let (mut line, mut column) = (1, 1);
     for (i, c) in sql.char_indices() {
         if line == location.line && column == location.column {
@@ -178,7 +179,7 @@ impl State<'_> {
         if f.name.0.len() != 1
             || !matches!(
                 f.name.0[0].value.to_ascii_lowercase().as_str(),
-                "json_value" | "json_query"
+                "json_value" | "json_query" | "json_query_array"
             )
         {
             return Ok(None);
@@ -192,7 +193,7 @@ impl State<'_> {
             || !f.within_group.is_empty()
             || self.view_depth != 0
             || self.snapshot.user_routines.iter().any(|n| {
-                ["json_value", "json_query", "json_type", "to_json_string"]
+                ["json_value", "json_query", "json_query_array", "json_type", "to_json_string"]
                     .iter()
                     .any(|name| n.eq_ignore_ascii_case(name))
             })
@@ -311,6 +312,7 @@ impl State<'_> {
             treatment: extract::classify(&steps, filter)?,
             path: steps,
             text: f.name.0[0].value.eq_ignore_ascii_case("json_value"),
+            array: f.name.0[0].value.eq_ignore_ascii_case("json_query_array"),
             span: Span { start, end: i },
             query,
             guards,
@@ -320,7 +322,9 @@ impl State<'_> {
     /// Attach the output action and any type-preserving SQL replacement.
     pub(super) fn json_projection(&mut self, e: Extract, ordinal: usize) -> Result<expr::Expr> {
         let mut out = expr::Expr::plain();
-        out.ty = Some(if e.text {
+        out.ty = Some(if e.array {
+            ColumnType::Array(Box::new(ColumnType::Json))
+        } else if e.text {
             ColumnType::Text
         } else {
             ColumnType::Json
@@ -337,9 +341,9 @@ impl State<'_> {
             Extraction::Filter(filter) => {
                 OutputRewrite::JsonExtract {
                     filter,
-                    base: ColumnType::Json,
+                    base: if e.array { ColumnType::Array(Box::new(ColumnType::Json)) } else { ColumnType::Json },
                     text: e.text,
-                    keep_empty: e.keep_empty,
+                    keep_empty: e.array || e.keep_empty,
                 }
             }
         };
@@ -512,6 +516,33 @@ mod tests {
         crate::ir::check::check(&stmt, &policy, &snapshot)
     }
     #[test]
+    fn sequence_analysis_preserves_following_json_rewrite_offsets() {
+        let sql = "/* \u{00e9} */ SELECT GET_NEXT_SEQUENCE_VALUE(SEQUENCE store.seq), JSON_VALUE(doc, '$.secret') FROM docs";
+        let checked = plan(sql, JsonMode::Tokenize).unwrap();
+        let replacements = checked.inputs.into_iter().map(|input| match input {
+            InputRewrite::ReplaceSpan { span, text } => (span, text),
+            _ => panic!("unexpected rewrite"),
+        }).collect::<Vec<_>>();
+        let forwarded = crate::ir::rewrite::splice(sql, &replacements).unwrap();
+        assert_eq!(forwarded, sql.replace("JSON_VALUE(doc, '$.secret')", "TO_JSON_STRING(JSON_QUERY(doc, '$.secret'))"));
+    }
+    #[test]
+    fn query_array_uses_path_filter_and_refuses_protected_transformations() {
+        for mode in [JsonMode::Show, JsonMode::Tokenize] {
+            let p = plan("SELECT JSON_QUERY_ARRAY(doc, '$') FROM docs", mode).unwrap();
+            assert!(matches!(&p.outputs[0], OutputRewrite::JsonExtract { base: ColumnType::Array(inner), text: false, .. } if **inner == ColumnType::Json));
+            for sql in [
+                "SELECT ARRAY_LENGTH(JSON_QUERY_ARRAY(doc, '$')) FROM docs",
+                "SELECT TO_JSON_STRING(JSON_QUERY_ARRAY(doc, '$')) FROM docs",
+                "SELECT JSON_QUERY_ARRAY(doc, '$') FROM docs ORDER BY 1",
+                "SELECT JSON_QUERY_ARRAY(doc, '$.secret') FROM docs GROUP BY 1",
+            ] { assert!(plan(sql, mode).is_err(), "{sql}"); }
+        }
+        let (mut snapshot, policy) = fixture(JsonMode::Show);
+        snapshot.user_routines = vec!["json_query_array".into()];
+        assert!(lower_gsql("SELECT JSON_QUERY_ARRAY(doc, '$') FROM docs", &snapshot, &policy).is_err());
+    }
+    #[test]
     fn then_return_of_json_filtered_column_is_refused() {
         for mode in [JsonMode::Show, JsonMode::Tokenize] {
             for sql in [
@@ -641,7 +672,6 @@ mod tests {
                 "JSON_VALUE(doc, '$.se\\cret')",
                 "JSON_VALUE(doc, '$.*')",
                 "JSON_VALUE(doc, '$[-1]')",
-                "JSON_QUERY_ARRAY(doc, '$')",
                 "JSON_VALUE_ARRAY(doc, '$')",
                 "JSON_KEYS(doc)",
                 "JSON_TYPE(doc)",
@@ -748,7 +778,7 @@ mod tests {
 
     #[test]
     fn generated_functions_and_ambiguous_prefixes_fail_closed() {
-        for name in ["json_value", "json_query", "json_type", "to_json_string"] {
+        for name in ["json_value", "json_query", "json_query_array", "json_type", "to_json_string"] {
             let (mut snapshot, policy) = fixture(JsonMode::Show);
             snapshot.user_routines.push(name.into());
             assert!(

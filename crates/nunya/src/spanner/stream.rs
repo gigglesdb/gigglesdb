@@ -225,7 +225,8 @@ pub fn rewrite_row(
     let mut released = Vec::new();
     for ((value, action), actual) in rewritten.iter_mut().zip(plan).zip(types) {
         if let OutputRewrite::JsonExtract { base, text, .. } = action
-            && (*base != ColumnType::Json || *actual != if *text { ColumnType::Text } else { ColumnType::Json })
+            && !((*base == ColumnType::Json && *actual == if *text { ColumnType::Text } else { ColumnType::Json })
+                || (!text && *base == ColumnType::Array(Box::new(ColumnType::Json)) && actual == base))
         { return Err(bad()); }
         if let OutputRewrite::JsonFilter { ty, .. } = action
             && (ty != actual || !matches!(ty, ColumnType::Json))
@@ -242,6 +243,31 @@ pub fn rewrite_row(
                     crate::json::filter::JsonOutput::Document(bytes) =>
                         Kind::StringValue(String::from_utf8(bytes).map_err(|_| bad())?),
                     crate::json::filter::JsonOutput::SqlNull => Kind::NullValue(0),
+                });
+            }
+            OutputRewrite::JsonExtract { filter, base: ColumnType::Array(_), text: false, .. } => {
+                use crate::json::{codec::{decode, encode, JsonFormat}, JsonLimits, JsonValue, filter::JsonOutput};
+                let Some(Kind::ListValue(list)) = &value.kind else { return Err(bad()); };
+                let mut input = String::from("[");
+                for (index, element) in list.values.iter().enumerate() {
+                    let Some(Kind::StringValue(fragment)) = &element.kind else { return Err(bad()); };
+                    decode(JsonFormat::SpannerJson, fragment.as_bytes(), &JsonLimits::default())?;
+                    if index != 0 { input.push(','); }
+                    input.push_str(fragment);
+                }
+                input.push(']');
+                let mut cell_tokens = vec![];
+                value.kind = Some(match json(filter, input.as_bytes(), &mut cell_tokens)? {
+                    JsonOutput::SqlNull => Kind::NullValue(0),
+                    JsonOutput::Document(bytes) => {
+                        let document = decode(JsonFormat::SpannerJson, &bytes, &JsonLimits::default())?;
+                        let JsonValue::Array(elements) = &document else { return Err(bad()); };
+                        let values = elements.iter().map(|element| {
+                            Ok(Value { kind: Some(Kind::StringValue(String::from_utf8(encode(JsonFormat::SpannerJson, element)?).map_err(|_| bad())?)) })
+                        }).collect::<Result<Vec<_>, Refusal>>()?;
+                        released.extend(cell_tokens);
+                        Kind::ListValue(prost_types::ListValue { values })
+                    }
                 });
             }
             OutputRewrite::JsonExtract { filter, text, keep_empty, .. } => {
@@ -633,6 +659,25 @@ mod extraction_tests {
     }
     fn run(row: &mut [Value], filter: JsonColumnFilter, text: bool) -> Result<Vec<String>, Refusal> {
         rewrite_row(row, &[OutputRewrite::JsonExtract { filter, base: ColumnType::Json, text, keep_empty: false }], &[if text { ColumnType::Text } else { ColumnType::Json }], &mut |_, _, _| unreachable!(), &mut |f, bytes, released| filter::apply_collect(&f.rules, f.mode, &ScopeKeys::new([7;32]), &StandardCodec, &std::collections::BTreeMap::from([(DomainName("d".into()), crate::policy::DomainSettings { tokenize: crate::policy::TokenizeSetting::Off, range: None })]), &JsonLimits::default(), JsonInput { format: JsonFormat::SpannerJson, bytes }, released))
+    }
+    #[test]
+    fn query_array_filters_each_json_element_without_plaintext_release() {
+        use crate::policy::PathSegment;
+        let domain = DomainName("d".into());
+        let mut rules = filter(JsonPathTreatment::Blind { domain: domain.clone(), ty: JsonTokenType::Text });
+        rules.rules[0].path = vec![PathSegment::AnyElement, PathSegment::Key("secret".into())];
+        let action = OutputRewrite::JsonExtract { filter: rules, base: ColumnType::Array(Box::new(ColumnType::Json)), text: false, keep_empty: true };
+        let mut row = [Value { kind: Some(Kind::ListValue(prost_types::ListValue { values: vec![cell("{\"secret\":\"hidden\",\"unknown\":\"hidden-too\"}"), cell("{\"secret\":\"another\"}")] })) }];
+        let tokens = rewrite_row(&mut row, std::slice::from_ref(&action), &[ColumnType::Array(Box::new(ColumnType::Json))], &mut |_, _, _| unreachable!(), &mut |f, bytes, released| filter::apply_collect(&f.rules, f.mode, &ScopeKeys::new([7;32]), &StandardCodec, &std::collections::BTreeMap::from([(domain.clone(), crate::policy::DomainSettings { tokenize: crate::policy::TokenizeSetting::Off, range: None })]), &JsonLimits::default(), JsonInput { format: JsonFormat::SpannerJson, bytes }, released)).unwrap();
+        assert_eq!(tokens.len(), 2);
+        let Some(Kind::ListValue(list)) = &row[0].kind else { panic!("array"); };
+        for (entry, token) in list.values.iter().zip(tokens) {
+            assert_eq!(entry, &cell(&format!("{{\"secret\":\"{token}\"}}")));
+        }
+        let mut malformed = [Value { kind: Some(Kind::ListValue(prost_types::ListValue { values: vec![cell("invalid")] })) }];
+        let original = malformed.clone();
+        assert!(rewrite_row(&mut malformed, &[action], &[ColumnType::Array(Box::new(ColumnType::Json))], &mut |_, _, _| unreachable!(), &mut |_, _, _| unreachable!()).is_err());
+        assert_eq!(malformed, original);
     }
     #[test]
     fn extraction_text_rendering_and_sql_null() {

@@ -2,6 +2,7 @@
 use crate::{
     error::{NyCode, Refusal},
     ir::*,
+    value::ColumnType,
     policy::{Policy, Treatment},
     schema::{Column, ColumnRef, Relation, Snapshot},
 };
@@ -276,8 +277,13 @@ pub fn lower_mutation(
                 values.values[column_index].kind,
                 Some(prost_types::value::Kind::NullValue(_))
             );
+            let commit_timestamp = matches!(col.ty, ColumnType::Timestamp | ColumnType::Timestamptz)
+                && matches!(&values.values[column_index].kind,
+                    Some(prost_types::value::Kind::StringValue(s)) if s == "spanner.commit_timestamp()");
             let value = if null {
                 ValueSource::Null
+            } else if commit_timestamp {
+                ValueSource::Generated
             } else {
                 let value = out.param(ValuePosition::MutationValue {
                     row,
@@ -374,6 +380,27 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+    #[test]
+    fn mutation_commit_timestamp_is_generated_only_for_timestamp_columns() {
+        let (mut snapshot, policy) = fixture();
+        let write = mutation::Write {
+            table: "Outbox".into(), columns: vec!["Name".into()],
+            values: vec![ListValue { values: vec![Value { kind: Some(prost_types::value::Kind::StringValue("spanner.commit_timestamp()".into())) }] }],
+        };
+        let mutation = Mutation { operation: Some(mutation::Operation::Insert(write)) };
+        for ty in [ColumnType::Text, ColumnType::Timestamp, ColumnType::Timestamptz] {
+            snapshot.relations[1].columns[1].ty = ty.clone();
+            let lowered = lower_mutation(&mutation, &snapshot, &policy).unwrap();
+            assert_eq!(lowered.stmt.writes[0].value, if ty == ColumnType::Text { ValueSource::Param(1) } else { ValueSource::Generated });
+            assert_eq!(lowered.positions.len(), usize::from(ty == ColumnType::Text));
+        }
+        snapshot.relations[1].columns[1].ty = ColumnType::Timestamptz;
+        let column = reference(&snapshot.relations[1], &snapshot.relations[1].columns[1]);
+        let mut protected = policy;
+        protected.columns.insert(column, Treatment::Blind { domain: DomainName("timestamp".into()) });
+        let lowered = lower_mutation(&mutation, &snapshot, &protected).unwrap();
+        assert!(check(&lowered.stmt, &protected, &snapshot).is_err());
     }
     #[test]
     fn blind_key_read_and_delete() {
