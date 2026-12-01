@@ -113,6 +113,43 @@ impl ReadLogSink {
         }
     }
 }
+/// Share of the per-principal daily quota that refusal records and summaries may
+/// spend: at most a quarter of it as a burst and a quarter of it per day.
+const REFUSAL_QUOTA_SHARE: f64 = 4.0;
+const SECONDS_PER_DAY: f64 = 86_400.0;
+impl ReadLogSink {
+    /// Refusal burst in bytes and refill in bytes per second actually in force: the
+    /// configured values, capped at a quarter of the principal quota as a burst and a
+    /// quarter of it per day, so refusals are coalesced long before they could spend
+    /// the quota and lock the principal out with NY009.
+    pub fn effective_refusal_limits(&self) -> (f64, f64) {
+        let limits = self.limits();
+        let (burst, rate) = (limits.refusal_burst_bytes as f64, limits.refusal_bytes_per_second as f64);
+        match self.principal_bytes_per_day() {
+            Some(quota) => {
+                let share = quota as f64 / REFUSAL_QUOTA_SHARE;
+                (burst.min(share), rate.min(share / SECONDS_PER_DAY))
+            }
+            None => (burst, rate),
+        }
+    }
+    /// Names-only warning when explicitly configured flood limits are capped by
+    /// [`Self::effective_refusal_limits`]; defaults on small files are capped silently.
+    pub fn refusal_limit_warning(&self) -> Option<String> {
+        let Self::File { limits, .. } = self else { return None };
+        let explicit = limits.principal_bytes_per_day.is_some()
+            || limits.refusal_burst_bytes != DEFAULT_REFUSAL_BURST_BYTES
+            || limits.refusal_bytes_per_second != DEFAULT_REFUSAL_BYTES_PER_SECOND;
+        let (burst, rate) = self.effective_refusal_limits();
+        let capped = burst < limits.refusal_burst_bytes as f64 || rate < limits.refusal_bytes_per_second as f64;
+        (explicit && capped).then(|| format!(
+            "readlog: refusal_burst_bytes {} and refusal_bytes_per_second {} exceed a quarter of principal_bytes_per_day {}; \
+             using a burst of {} bytes and {:.3} bytes per second so refusals are coalesced before the quota runs out",
+            limits.refusal_burst_bytes, limits.refusal_bytes_per_second, self.principal_bytes_per_day().unwrap_or(0),
+            burst.floor(), rate,
+        ))
+    }
+}
 /// Default refusal burst, in bytes of refused-statement records per principal.
 pub(crate) const DEFAULT_REFUSAL_BURST_BYTES: u64 = 65_536;
 /// Default refusal refill rate, in bytes per second per principal.

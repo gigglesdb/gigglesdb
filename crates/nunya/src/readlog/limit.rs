@@ -70,9 +70,14 @@ struct Config {
 impl Config {
     fn from_sink(sink: &ReadLogSink) -> Self {
         let limits = sink.limits();
+        if let Some(warning) = sink.refusal_limit_warning() {
+            eprintln!("{warning}");
+        }
+        // Capped so coalescing starts well before the principal quota is spent.
+        let (burst, per_second) = sink.effective_refusal_limits();
         Self {
-            refusal_burst: limits.refusal_burst_bytes as f64,
-            refusal_per_ms: limits.refusal_bytes_per_second as f64 / 1000.0,
+            refusal_burst: burst,
+            refusal_per_ms: per_second / 1000.0,
             summary_ms: limits.refusal_summary_ms,
             quota: sink.principal_bytes_per_day().map(|quota| quota as f64),
         }
@@ -315,7 +320,7 @@ impl Limiter {
                 entry.refusal.level -= len;
             }
             entry.quota.level -= len;
-            self.take_summary(&key, entry)?
+            self.take_summary(&key, entry, None)?
         };
         self.emit(sink, summary, Prepared::Statement(rec, &bytes))?;
         self.flush_due(sink)
@@ -329,7 +334,7 @@ impl Limiter {
             let mut state = self.state.lock().map_err(|_| failure())?;
             let entry = state.principal(&rec.principal, now);
             entry.quota.level -= bytes.len() as f64;
-            self.take_summary(&rec.principal, entry)?
+            self.take_summary(&rec.principal, entry, None)?
         };
         self.emit(sink, summary, Prepared::Lifecycle(rec, &bytes))?;
         self.flush_due(sink)
@@ -357,7 +362,8 @@ impl Limiter {
             let mut summaries = Vec::new();
             for key in keys {
                 let entry = state.principal(&key, now);
-                if let Some(summary) = self.take_summary(&key, entry)? {
+                // A periodic summary waits for room in the refusal bucket; a forced one does not.
+                if let Some(summary) = self.take_summary(&key, entry, (!force).then_some(config.refusal_burst))? {
                     summaries.push(summary);
                 }
             }
@@ -378,12 +384,24 @@ impl Limiter {
         result
     }
 
-    fn take_summary(&self, key: &str, entry: &mut Principal) -> Result<Option<Summary>, Refusal> {
-        let Some(pending) = entry.pending.take() else { return Ok(None) };
+    /// Take a principal's pending summary. A summary is never suppressed, only delayed: it is
+    /// charged to the quota like any record and also to the refusal bucket (which may go
+    /// negative), so a refusal-only flood spends at most the capped refusal share of the
+    /// quota. A `paced` (periodic) summary stays pending until the bucket, of capacity
+    /// `paced`, has room for it, or is full when the summary is larger than the bucket.
+    fn take_summary(&self, key: &str, entry: &mut Principal, paced: Option<f64>) -> Result<Option<Summary>, Refusal> {
+        let Some(pending) = entry.pending.as_ref() else { return Ok(None) };
         let ts = self.clock.unix_ms();
         let bytes = pending.encode(key, ts)?;
-        // A summary is never suppressed; it is charged to the principal like any record.
-        entry.quota.level -= bytes.len() as f64;
+        let len = bytes.len() as f64;
+        if let Some(capacity) = paced
+            && entry.refusal.level < len.min(capacity)
+        {
+            return Ok(None);
+        }
+        let Some(pending) = entry.pending.take() else { return Ok(None) };
+        entry.refusal.level -= len;
+        entry.quota.level -= len;
         Ok(Some(Summary { principal: key.to_owned(), pending, ts, bytes }))
     }
 
@@ -548,6 +566,82 @@ pub(crate) mod tests {
         assert!(!PathBuf::from(format!("{}.1", path.display())).exists());
         drop(sink);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn small_log_refusal_flood_is_coalesced_before_the_quota() {
+        let dir = temp();
+        let path = dir.join("audit");
+        let clock = FakeClock::new(START);
+        // Quota 64 KiB * 2 / 4 = 32 KiB, below the default 64 KiB refusal burst.
+        let config = sink_config(&path, 64 * 1024, 2, ReadLogLimits::default());
+        assert_eq!(config.principal_bytes_per_day(), Some(32 * 1024));
+        assert_eq!(config.effective_refusal_limits(), (8.0 * 1024.0, 8.0 * 1024.0 / 86_400.0));
+        assert_eq!(config.refusal_limit_warning(), None, "defaults are capped silently");
+        let limiter = Limiter::new(clock.clone(), &config);
+        let sink = open(&config, &limiter);
+        let principal = PrincipalId([1; 16]);
+        let refuse = |i: u64| {
+            let sql = format!("SELECT secret FROM api_keys WHERE id = {}", i % 40);
+            statement(&clock, 1, &sql, Outcome::Refused(NyCode::MaskedExpression))
+        };
+        let mut refused = 0;
+        for i in 0..10_000 {
+            limiter.admit(&*sink, &principal, "postgres").unwrap();
+            limiter.write(&*sink, &refuse(i)).unwrap();
+            refused += 1;
+        }
+        // A sustained flood for a day: one refusal every 10 s and the periodic flush.
+        for i in 0..8_640 {
+            clock.advance(10_000);
+            limiter.admit(&*sink, &principal, "postgres").unwrap();
+            limiter.write(&*sink, &refuse(i)).unwrap();
+            limiter.flush_due(&*sink).unwrap();
+            refused += 1;
+        }
+        // The flooder is not locked out: an allowed statement still runs and is logged.
+        let allowed = "SELECT code_lower FROM coupons WHERE id = 3";
+        limiter.admit(&*sink, &principal, "postgres").unwrap();
+        limiter.write(&*sink, &statement(&clock, 1, allowed, Outcome::Allowed)).unwrap();
+        limiter.flush_all(&*sink).unwrap();
+        let all = records(&path);
+        assert!(all.iter().any(|r| is_marker(r, allowed)));
+        let written = all.iter().filter(|r| r["kind"] == "statement" && r["outcome"] != "allowed").count() as u64;
+        let summaries: Vec<_> = all.iter().filter(|r| r["kind"] == "refusals_suppressed").collect();
+        let suppressed: u64 = summaries.iter().map(|s| s["suppressed"].as_u64().unwrap()).sum();
+        assert_eq!(written + suppressed, refused);
+        assert!(suppressed > 18_000, "{written} written");
+        assert!(summaries.iter().all(|s| s["by_code"].as_array().unwrap().iter().all(|c| c["code"] != "NY009")));
+        assert!(limiter.metrics(&*sink).contains(&("nunya_readlog_quota_refusals_total".into(), 0)));
+        // Refusal records and summaries stay within a burst, a day of the capped refill and
+        // the overshoot of one summary plus the final forced one: well inside the quota.
+        let refusal_bytes: u64 = std::fs::read_to_string(&path).unwrap().lines()
+            .filter(|l| !l.contains("\"outcome\":\"allowed\"")).map(|l| l.len() as u64 + 1).sum();
+        assert!(refusal_bytes < 22 * 1024, "{refusal_bytes}");
+        drop(sink);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_refusal_limits_over_the_quota_share_warn() {
+        let path = Path::new("audit");
+        let explicit = ReadLogLimits { principal_bytes_per_day: Some(4_000), ..Default::default() };
+        let sink = sink_config(path, 1 << 30, 2, explicit);
+        assert_eq!(sink.effective_refusal_limits(), (1_000.0, 1_000.0 / 86_400.0));
+        let warning = sink.refusal_limit_warning().unwrap();
+        assert!(warning.starts_with("readlog: refusal_burst_bytes 65536 and refusal_bytes_per_second 512 exceed"), "{warning}");
+        assert!(warning.contains("using a burst of 1000 bytes"), "{warning}");
+        let burst = ReadLogLimits { refusal_burst_bytes: 1 << 20, ..Default::default() };
+        assert!(sink_config(path, 64 * 1024, 2, burst).refusal_limit_warning().is_some());
+        // Limits inside the share are used as configured, without a warning.
+        let fits = ReadLogLimits { refusal_burst_bytes: 100, refusal_bytes_per_second: 1, ..Default::default() };
+        let sink = sink_config(path, 1 << 30, 2, fits);
+        assert_eq!(sink.effective_refusal_limits(), (100.0, 1.0));
+        assert_eq!(sink.refusal_limit_warning(), None);
+        let default = sink_config(path, 100 * 1024 * 1024, 10, ReadLogLimits::default());
+        assert_eq!(default.effective_refusal_limits(), (65_536.0, 512.0));
+        assert_eq!(ReadLogSink::Stdout.effective_refusal_limits(), (65_536.0, 512.0));
+        assert_eq!(ReadLogSink::Stdout.refusal_limit_warning(), None);
     }
 
     #[test]
