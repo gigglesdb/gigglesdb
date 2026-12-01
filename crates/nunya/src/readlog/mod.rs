@@ -22,7 +22,7 @@ pub enum Outcome {
     /// Statement was refused with a fixed code.
     Refused(NyCode),
 }
-/// Data supplied by the session after redacting explicit tokenize arguments.
+/// Data supplied by the session after redacting caller literals and comments.
 #[derive(Clone)]
 pub struct ReadLogRecord {
     /// Unix timestamp in milliseconds.
@@ -45,7 +45,7 @@ pub struct ReadLogRecord {
     pub config_revision: Option<String>,
     /// Hex SHA-256 of normalized statement text.
     pub statement_fingerprint: String,
-    /// Statement with tokenize plaintext removed.
+    /// Statement with caller literals, comments and tokenize plaintext removed.
     pub statement: String,
     /// Statement outcome.
     pub outcome: Outcome,
@@ -536,7 +536,7 @@ pub fn open_sink(sink: &ReadLogSink, limiter: &Limiter) -> Result<Box<dyn ReadLo
 }
 /// Fingerprint preserving case and collapsing whitespace everywhere, including quotes.
 /// This intentionally simple normalization is not a SQL semantic canonicalization.
-/// Callers MUST pass text already processed by `redact_tokenize_args`: hashes of
+/// Callers MUST pass text already processed by `redact_statement`: hashes of
 /// low-entropy plaintext are brute-forceable.
 pub fn statement_fingerprint(sql: &str) -> String {
     let normalized = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -544,6 +544,67 @@ pub fn statement_fingerprint(sql: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+/// Redact SQL before storage, fingerprinting, truncation or refusal coalescing.
+/// This is lexical, so it also covers statements refused before parsing. Never
+/// include tokenizer errors or uncertain source text in the returned label.
+pub fn redact_statement(sql: &str, dialect: &dyn sqlparser::dialect::Dialect) -> String {
+    use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+    const REDACTED: &str = "'<redacted>'";
+    const UNCERTAIN: &str = "<redacted statement>";
+    // Backslash quoting depends on dialect and PostgreSQL session settings.
+    // Withhold the whole text rather than risk disagreeing on a string's end.
+    if sql.contains('\\') {
+        return UNCERTAIN.into();
+    }
+    // Keep the stronger existing rule for tokenize's entire plaintext expression,
+    // including non-literal arguments and malformed calls.
+    let sql = redact_tokenize_args(sql);
+    let Ok(tokens) = Tokenizer::new(dialect, &sql).tokenize() else {
+        return UNCERTAIN.into();
+    };
+    // PostgreSQL numeric separators and base prefixes are newer than this
+    // tokenizer. It may split their payload into a number and an identifier.
+    if tokens.windows(2).any(|pair| {
+        matches!(pair[0], Token::Number(..) | Token::HexStringLiteral(_))
+            && matches!(pair[1], Token::Word(_))
+    }) {
+        return UNCERTAIN.into();
+    }
+    let mut out = String::new();
+    for token in tokens {
+        match token {
+            Token::EOF => {}
+            Token::Char(_) => return UNCERTAIN.into(),
+            Token::Whitespace(Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)) => out.push(' '),
+            Token::Word(ref word) if word.quote_style.is_some()
+                || word.value.eq_ignore_ascii_case("true")
+                || word.value.eq_ignore_ascii_case("false")
+                || word.value.eq_ignore_ascii_case("null") => out.push_str(REDACTED),
+            Token::Number(..)
+            | Token::SingleQuotedString(_)
+            | Token::DoubleQuotedString(_)
+            | Token::TripleSingleQuotedString(_)
+            | Token::TripleDoubleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleSingleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_)
+            | Token::SingleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleSingleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_) => out.push_str(REDACTED),
+            // Remaining tokens are identifiers, whitespace, operators and parameter
+            // names; bound values are never supplied to this function.
+            _ => out.push_str(&token.to_string()),
+        }
+    }
+    out
 }
 fn ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 128
@@ -1123,6 +1184,46 @@ mod tests {
         assert_eq!(value["statement_sha256"], short_sha256(&rec.statement));
         let short: serde_json::Value = serde_json::from_slice(&line(&record()).unwrap()).unwrap();
         assert!(short.get("statement_len").is_none() && short.get("statement_sha256").is_none());
+    }
+    #[test]
+    fn read_log_literals_are_redacted_in_pg_lexical_forms() {
+        for sql in [
+            "SELECT 'private-value', 764321, 7.64321e5, TRUE, FALSE, NULL",
+            "SELECT 0b101011, 0o764321, 0XABCDEF, 123_764321, 0xAB_abcdef",
+            "SELECT E'private-value\\\'tail', U&'private-value', B'101011', X'abcdef'",
+            "SELECT $tag$private-value ' inner $tag$, $$private-value$$",
+            "SELECT value /* private-value /* nested */ end */ FROM items -- private-value\n",
+            "SELECT nunya_tokenize('private-value', ARRAY['private-value'])",
+            "SELECT 'private-value",
+            "SELECT /* private-value",
+            "SELECT \"private-value",
+            "SELECT $tag$private-value",
+        ] {
+            let redacted = redact_statement(sql, &sqlparser::dialect::PostgreSqlDialect {});
+            for payload in ["private-value", "764321", "7.64321", "101011", "abcdef", "TRUE", "FALSE", "NULL"] {
+                assert!(!redacted.contains(payload), "{redacted}");
+            }
+        }
+    }
+    #[test]
+    fn redacted_statement_metadata_is_independent_of_literal_payloads() {
+        let mut encodings = Vec::new();
+        for payload in ["private-value", "another-value"] {
+            let mut rec = record();
+            let sql = format!("SELECT {} '{payload}' /* {payload} */", "identifier, ".repeat(500));
+            rec.statement = redact_statement(&sql, &sqlparser::dialect::PostgreSqlDialect {});
+            rec.statement_fingerprint = statement_fingerprint(&rec.statement);
+            let bytes = line(&rec).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains(payload));
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value["statement_len"].as_u64().unwrap() > MAX_STATEMENT_BYTES as u64);
+            assert_eq!(value["statement_sha256"], short_sha256(&rec.statement));
+            encodings.push(bytes);
+        }
+        assert_eq!(encodings[0], encodings[1]);
+        for sql in ["SELECT 'private-value", "SELECT /* private-value", "SELECT E'private\\'value'"] {
+            assert_eq!(redact_statement(sql, &sqlparser::dialect::PostgreSqlDialect {}), "<redacted statement>");
+        }
     }
     #[test]
     fn fingerprints_use_redacted_plaintext() {

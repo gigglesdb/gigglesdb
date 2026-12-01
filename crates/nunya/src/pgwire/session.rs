@@ -15,7 +15,7 @@ use crate::{
         ValueSource,
     },
     policy::{DomainName, Policy, TokenizeSetting, fence::{ReleaseSlot, tightens}},
-    readlog::{LifecycleActor, LifecycleKind, LifecycleRecord, Outcome, ReadLogRecord, redact_tokenize_args, statement_fingerprint},
+    readlog::{LifecycleActor, LifecycleKind, LifecycleRecord, Outcome, ReadLogRecord, redact_statement, statement_fingerprint},
     state::{
         authority::{AdmitError, Operation, TokenizeError, TokenizeLimits},
         model::Mode,
@@ -333,7 +333,7 @@ impl Session {
         })
     }
     fn record(&self, sql: &str, outcome: Outcome) -> ReadLogRecord {
-        let statement = redact_tokenize_args(sql);
+        let statement = redact_statement(sql, &sqlparser::dialect::PostgreSqlDialect {});
         ReadLogRecord {
             ts_unix_ms: (self.ctx.clock)(),
             principal: self.principal,
@@ -2766,6 +2766,36 @@ pub(crate) mod tests {
         assert!(out.close);
         assert!(out.upstream.is_empty());
         assert_eq!(out.client.len(), 1);
+    }
+    #[test]
+    fn read_log_literals_are_redacted_on_both_pg_routes() {
+        for spanner_pg in [false, true] {
+            for (sql, allowed) in [
+                ("SELECT 'private-value'", true),
+                ("SELECT value FROM items WHERE value = 'private-value'", false),
+                ("SELECT 'private-value", false),
+                ("SELECT value FROM items /* private-value */ WHERE value = $$private-value$$", false),
+                ("SELECT nunya_tokenize('secret', 'private-value')", true),
+                ("SELECT nunya_tokenize('secret', E'private-value')", false),
+            ] {
+                let f = Fixture::new();
+                let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+                snapshot.spanner_pg = spanner_pg;
+                *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+                let mut s = f.session();
+                let out = s.frontend(Frontend::Query(sql.into()));
+                if !allowed {
+                    assert!(out.upstream.is_empty());
+                }
+                let records = f.identities.lock().unwrap();
+                assert!(!records.is_empty(), "{sql}");
+                for record in records.iter() {
+                    assert_eq!(matches!(record.outcome, Outcome::Allowed), allowed, "{sql}");
+                    assert!(!record.statement.contains("private-value"), "{}", record.statement);
+                    assert_eq!(record.statement_fingerprint, statement_fingerprint(&record.statement));
+                }
+            }
+        }
     }
     #[test]
     fn read_log_quota_refuses_statements_before_they_run() {

@@ -140,7 +140,7 @@ fn deallocate_named_removes_only_confirmed_statement_and_handles_local_names() {
     assert!(s.prepared.contains_key("s2"));
     assert!(
         f.identities.lock().unwrap().iter().any(|record| {
-            record.statement == sql && matches!(record.outcome, Outcome::Allowed)
+            record.statement == "DEALLOCATE PREPARE '<redacted>'" && matches!(record.outcome, Outcome::Allowed)
         })
     );
 }

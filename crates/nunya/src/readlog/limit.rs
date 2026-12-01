@@ -530,6 +530,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn refusal_summary_statement_previews_contain_only_redacted_text() {
+        let dir = temp();
+        let path = dir.join("audit");
+        let clock = FakeClock::new(START);
+        let config = sink_config(&path, 64 * 1024, 2, ReadLogLimits::default());
+        let limiter = Limiter::new(clock.clone(), &config);
+        let sink = open(&config, &limiter);
+        for i in 0..64 {
+            let sql = format!("SELECT secret FROM api_keys WHERE secret = 'private-value-{i}' /* private-comment-{i} */");
+            let redacted = crate::readlog::redact_statement(&sql, &sqlparser::dialect::PostgreSqlDialect {});
+            limiter.write(&*sink, &statement(&clock, 1, &redacted, Outcome::Refused(NyCode::BlindOperation))).unwrap();
+        }
+        limiter.flush_all(&*sink).unwrap();
+        let all = records(&path);
+        let summaries: Vec<_> = all.iter().filter(|r| r["kind"] == "refusals_suppressed").collect();
+        assert!(!summaries.is_empty());
+        assert_eq!(summaries[0]["fingerprints"].as_array().unwrap().len(), 1);
+        let encoded = serde_json::to_string(&all).unwrap();
+        assert!(!encoded.contains("private-value") && !encoded.contains("private-comment"));
+        drop(sink);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn marker_survives_refusal_flood() {
         let dir = temp();
         let path = dir.join("audit");

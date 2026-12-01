@@ -16,7 +16,7 @@ use crate::{
     error::{NyCode, Refusal},
     ir::{InputRewrite, RewritePlan, StatementKind, ValueSource, check::check},
     policy::{DomainName, Policy, TokenizeSetting, Treatment, ReleaseSlot, tightens},
-    readlog::{LifecycleRecord, LifecycleKind, LifecycleActor, Outcome, ReadLog, ReadLogRecord, redact_tokenize_args, statement_fingerprint},
+    readlog::{LifecycleRecord, LifecycleKind, LifecycleActor, Outcome, ReadLog, ReadLogRecord, redact_statement, statement_fingerprint},
     schema::Snapshot,
     state::authority::{AdmitError, Operation, TokenizeError, TokenizeLimits},
     token::{SessionId, StandardCodec, TokenCodec, keys::RootKey},
@@ -1659,7 +1659,7 @@ fn sql_statement(sql: &str) -> String {
     {
         "Spanner nunya_tokenize".into()
     } else {
-        redact_tokenize_args(sql)
+        redact_statement(sql, &sqlparser::dialect::BigQueryDialect {})
     }
 }
 
@@ -3244,6 +3244,7 @@ mod tests {
     }
 
     fn assert_refused_statement(records: &Mutex<Vec<ReadLogRecord>>, code: NyCode, statement: &str) {
+        let statement = sql_statement(statement);
         let records = records.lock().unwrap();
         assert_eq!(records.len(), 1);
         let record = &records[0];
@@ -3251,9 +3252,48 @@ mod tests {
         assert_eq!(record.rows, 0);
         assert!(record.tokens_released.is_empty());
         assert_eq!(record.statement, statement);
-        assert_eq!(record.statement_fingerprint, statement_fingerprint(statement));
+        assert_eq!(record.statement_fingerprint, statement_fingerprint(&statement));
     }
 
+    #[tokio::test]
+    async fn read_log_literals_are_redacted_on_native_sql() {
+        for (sql, refused) in [
+            ("SELECT email FROM customers WHERE email LIKE '%private-value%'", true),
+            ("SELECT email FROM customers /* private-value */ WHERE 'private-value' = 'private-value'", false),
+            ("SELECT 'private-value", true),
+        ] {
+            let (f, records) = audited_fixture().await;
+            let req = f.query(sql).await;
+            let result = f.svc.execute_sql(f.request(req, "alice")).await;
+            assert_eq!(result.is_err(), refused, "{sql}");
+            let records = records.lock().unwrap();
+            assert!(!records.is_empty());
+            for record in records.iter() {
+                assert_eq!(matches!(record.outcome, Outcome::Refused(_)), refused);
+                assert!(!record.statement.contains("private-value"), "{}", record.statement);
+                assert_eq!(record.statement_fingerprint, statement_fingerprint(&record.statement));
+            }
+        }
+    }
+    #[test]
+    fn read_log_literals_are_redacted_in_native_lexical_forms() {
+        for sql in [
+            "SELECT 'private-value', 764321, TRUE, FALSE",
+            r#"SELECT "private-value", '''private-value ' inner''', """private-value " inner""""#,
+            r#"SELECT r'private-value', b'private-value', br"private-value""#,
+            "SELECT value /* private-value */ FROM items -- private-value\n",
+            "SELECT 'private-value",
+            "SELECT /* private-value",
+            "SELECT `private-value",
+            r#"SELECT "private-value"#,
+            "SELECT nunya_tokenize('private-value', 'private-value')",
+        ] {
+            let redacted = sql_statement(sql);
+            assert!(!redacted.contains("private-value"), "{redacted}");
+            assert!(!redacted.contains("764321"), "{redacted}");
+            assert!(!redacted.contains("TRUE") && !redacted.contains("FALSE"), "{redacted}");
+        }
+    }
     #[tokio::test]
     async fn ny001_audits_sql_refusal_without_parameter_values() {
         let (f, records) = audited_fixture().await;
