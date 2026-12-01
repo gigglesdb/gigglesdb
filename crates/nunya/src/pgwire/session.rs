@@ -2296,6 +2296,7 @@ pub(crate) mod tests {
         snapshot.spanner_indexes = vec![crate::schema::SpannerIndex { schema: "public".into(), table: "items".into(), name: "by_value".into(), index_type: "INDEX".into(), key_columns: vec!["value".into()], null_filtered: false }];
         *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot.clone());
         snapshot.relations[0].columns.push(Column { name: "id".into(), ty: ColumnType::Text, nullable: true, generated: None, default: None });
+        snapshot.relations[0].primary_key = vec!["id".into()];
         snapshot.spanner_indexes[0].name = "by_id".into();
         snapshot.spanner_indexes[0].key_columns = vec!["id".into()];
         let mut policy = (**f.ctx.policy.read().unwrap()).clone();
@@ -2308,6 +2309,18 @@ pub(crate) mod tests {
         let fingerprint = snapshot.fingerprint;
         snapshot.spanner_indexes[0].key_columns = vec!["value".into()];
         assert_eq!(snapshot.fingerprint,fingerprint);
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot.clone());
+        let out = session.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+        assert_eq!(code(&out),"NY004");
+        assert!(out.upstream.is_empty());
+
+        // The implicit primary-key suffix is rechecked even if the index keys stay shown.
+        snapshot.spanner_indexes[0].key_columns = vec!["id".into()];
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot.clone());
+        let mut session = f.session();
+        prepare_admission_portal(&mut session, sql);
+        snapshot.relations[0].primary_key = vec!["value".into()];
+        assert_eq!(snapshot.fingerprint, fingerprint);
         *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
         let out = session.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
         assert_eq!(code(&out),"NY004");

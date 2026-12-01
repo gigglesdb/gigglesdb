@@ -221,7 +221,7 @@ impl ConstraintCoverage {
             && self.columns.contains(&column.column)
     }
 }
-/// Secondary-index access paths used only to validate Spanner SQL hints.
+/// Secondary-index access paths captured from the trusted Spanner catalog.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct SpannerIndex {
     /// Owning schema.
@@ -232,7 +232,8 @@ pub struct SpannerIndex {
     pub name: String,
     /// INDEX, SEARCH, or another catalog index kind.
     pub index_type: String,
-    /// Key columns in ordinal order, excluding STORING columns.
+    /// Catalog key columns in ordinal order, excluding STORING columns.
+    /// Use `Snapshot::spanner_index_keys` to include implicit primary-key suffixes.
     pub key_columns: Vec<String>,
     /// Whether NULL keys are excluded.
     pub null_filtered: bool,
@@ -240,7 +241,7 @@ pub struct SpannerIndex {
 /// Snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
-    /// Hint-validation metadata; excluded from legacy schema fingerprints.
+    /// Trusted Spanner access-path metadata; excluded from legacy schema fingerprints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spanner_indexes: Vec<SpannerIndex>,
     /// Enables Spanner-specific comment validation on the PostgreSQL wire route.
@@ -271,6 +272,42 @@ pub struct Snapshot {
     pub taken_at_unix_ms: u64,
 }
 impl Snapshot {
+    /// Resolve an ordinary index's effective ordering keys, including the base
+    /// primary-key suffix. Missing, ambiguous or incomplete metadata refuses.
+    /// Both native reads and forced SQL indexes must check every returned key.
+    pub fn spanner_index_keys(&self, table: &Relation, name: &str) -> Option<Vec<String>> {
+        if table.kind != RelationKind::Table || table.primary_key.is_empty() {
+            return None;
+        }
+        let mut found = self.spanner_indexes.iter().filter(|index| {
+            index.schema.eq_ignore_ascii_case(&table.schema)
+                && index.table.eq_ignore_ascii_case(&table.name)
+                && index.name.eq_ignore_ascii_case(name)
+        });
+        let index = found.next()?;
+        if found.next().is_some() || index.index_type != "INDEX" || index.key_columns.is_empty() {
+            return None;
+        }
+        let resolve = |names: &[String]| -> Option<Vec<String>> {
+            let mut keys = Vec::new();
+            for name in names {
+                let mut columns = table.columns.iter().filter(|c| c.name.eq_ignore_ascii_case(name));
+                let column = columns.next()?;
+                if columns.next().is_some() || keys.contains(&column.name) {
+                    return None;
+                }
+                keys.push(column.name.clone());
+            }
+            Some(keys)
+        };
+        let mut keys = resolve(&index.key_columns)?;
+        for key in resolve(&table.primary_key)? {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        Some(keys)
+    }
     /// Build a snapshot with a canonical, order-independent schema fingerprint.
     pub fn new(
         relations: Vec<Relation>,
@@ -491,6 +528,26 @@ mod tests {
             view_definition: None,
             primary_key: vec![],
         }
+    }
+    #[test]
+    fn effective_spanner_index_keys_append_only_missing_pk_columns_in_order() {
+        let mut table = relation("");
+        table.columns = ["a", "b", "c"].into_iter().map(|name| Column {
+            name: name.into(), ty: ColumnType::Text, nullable: false,
+            generated: None, default: None,
+        }).collect();
+        table.primary_key = vec!["a".into(), "c".into()];
+        let mut snapshot = Snapshot::new(vec![table], vec![], vec!["".into()], 0);
+        snapshot.spanner_indexes.push(SpannerIndex {
+            schema: "".into(), table: "items".into(), name: "by_b".into(),
+            index_type: "INDEX".into(), key_columns: vec!["b".into(), "a".into()], null_filtered: true,
+        });
+        assert_eq!(snapshot.spanner_index_keys(&snapshot.relations[0], "by_b").unwrap(), ["b", "a", "c"]);
+        // Catalogs that already include the implicit suffix must not duplicate it.
+        snapshot.spanner_indexes[0].key_columns.push("c".into());
+        assert_eq!(snapshot.spanner_index_keys(&snapshot.relations[0], "by_b").unwrap(), ["b", "a", "c"]);
+        snapshot.relations[0].primary_key = vec!["missing".into()];
+        assert!(snapshot.spanner_index_keys(&snapshot.relations[0], "by_b").is_none());
     }
     #[test]
     fn hint_catalog_preserves_legacy_snapshots_and_fingerprints() {

@@ -2541,6 +2541,7 @@ mod tests {
         );
     }
     include!("proxy/transport_tests.rs");
+    include!("proxy/index_tests.rs");
 
     #[tokio::test]
     async fn f3_json_rpc_filtered_masked_and_guarded_unary_and_streaming() {
@@ -2611,6 +2612,7 @@ mod tests {
         hold_rollback: std::sync::atomic::AtomicBool,
         parts: Mutex<Option<Vec<PartialResultSet>>>,
         seen: Mutex<Vec<ExecuteSqlRequest>>,
+        reads: Mutex<Vec<ReadRequest>>,
         commits: Mutex<Vec<CommitRequest>>,
         deleted: Mutex<Vec<String>>,
         batches: Mutex<Vec<ExecuteBatchDmlRequest>>,
@@ -2882,10 +2884,14 @@ mod tests {
             Ok(Response::new(Transaction { precommit_token: self.result_token.lock().unwrap().clone(), ..self.transaction() }))
         }
         async fn read(&self, req: Request<ReadRequest>) -> Result<Response<ResultSet>, Status> {
-            self.execute_sql(Request::new(ExecuteSqlRequest { transaction: req.into_inner().transaction, ..Default::default() })).await
+            let req = req.into_inner();
+            self.reads.lock().unwrap().push(req.clone());
+            self.execute_sql(Request::new(ExecuteSqlRequest { transaction: req.transaction, ..Default::default() })).await
         }
         async fn streaming_read(&self, req: Request<ReadRequest>) -> Result<Response<ResultStream>, Status> {
-            self.execute_streaming_sql(Request::new(ExecuteSqlRequest { transaction: req.into_inner().transaction, ..Default::default() })).await
+            let req = req.into_inner();
+            self.reads.lock().unwrap().push(req.clone());
+            self.execute_streaming_sql(Request::new(ExecuteSqlRequest { transaction: req.transaction, ..Default::default() })).await
         }
         async fn rollback(&self, req: Request<RollbackRequest>) -> Result<Response<()>, Status> {
             let req = req.into_inner();

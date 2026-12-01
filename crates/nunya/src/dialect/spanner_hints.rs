@@ -309,28 +309,11 @@ impl Hints {
             }
             for (key, value) in &group.entries {
                 if key == "FORCE_INDEX" && !value.eq_ignore_ascii_case("_BASE_TABLE") {
-                    let mut found = snapshot.spanner_indexes.iter().filter(|i| {
-                        i.schema.eq_ignore_ascii_case(&r.schema)
-                            && i.table.eq_ignore_ascii_case(&r.name)
-                            && i.name.eq_ignore_ascii_case(value)
-                    });
-                    let index = found.next().ok_or_else(refuse)?;
-                    if found.next().is_some()
-                        || index.index_type != "INDEX"
-                        || index.key_columns.is_empty()
-                    {
-                        return Err(refuse());
-                    }
-                    for key in &index.key_columns {
-                        let column = r
-                            .columns
-                            .iter()
-                            .find(|c| c.name.eq_ignore_ascii_case(key))
-                            .ok_or_else(refuse)?;
+                    for key in snapshot.spanner_index_keys(r, value).ok_or_else(refuse)? {
                         let column = ColumnRef {
                             schema: r.schema.clone(),
                             table: r.name.clone(),
-                            column: column.name.clone(),
+                            column: key,
                         };
                         if policy.treatment(&column) != Some(&Treatment::Show)
                             || policy.json_filter(&column).is_some()
@@ -416,7 +399,7 @@ mod tests {
                     default: None,
                 })
                 .collect(),
-            primary_key: vec!["secret".into()],
+            primary_key: vec!["id".into()],
             view_definition: None,
         };
         let mut snapshot = Snapshot::new(vec![relation], vec![], vec!["".into()], 0);
@@ -577,6 +560,18 @@ mod tests {
         s.relations[0].kind = RelationKind::View;
         s.relations[0].view_definition = Some("SELECT 'x' AS id".into());
         assert!(lower_gsql("SELECT id FROM records@{FORCE_INDEX=_BASE_TABLE}", &s, &p).is_err());
+    }
+    #[test]
+    fn forced_index_checks_implicit_primary_key_suffix() {
+        let (mut s, mut p) = fixture();
+        let sql = "SELECT id FROM records@{FORCE_INDEX=by_id}";
+        lower_gsql(sql, &s, &p).unwrap();
+        s.relations[0].primary_key = vec!["secret".into()];
+        assert!(lower_gsql(sql, &s, &p).is_err());
+        p.columns.insert(ColumnRef { schema: "".into(), table: "records".into(), column: "secret".into() }, Treatment::Show);
+        lower_gsql(sql, &s, &p).unwrap();
+        s.relations[0].primary_key.clear();
+        assert!(lower_gsql(sql, &s, &p).is_err());
     }
     #[test]
     fn literals_and_comments_are_not_google_sql_hints() {

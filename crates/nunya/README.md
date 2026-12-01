@@ -265,13 +265,39 @@ GoogleSQL JSON_VALUE, JSON_QUERY and JSON_QUERY_ARRAY on SHOW JSON columns witho
 
 Spanner SQL accepts a checked subset of optimizer hints (`@{...}` in native
 GoogleSQL, `/*@ ... */` in Spanner PostgreSQL). `FORCE_INDEX` permits `_BASE_TABLE`
-or an ordinary index whose complete key is explicitly shown; protected or unknown
+or an ordinary index whose complete effective ordering key (including implicit
+primary-key suffix columns) is Show in the effective policy; protected or unknown
 keys, MERGE_JOIN, and ordering optimizations are refused. Lock hints require write
 admission. Accepted hint bytes are forwarded unchanged. Every PostgreSQL-wire route
 refuses `/*+ ... */` optimizer comments (including pg_hint_plan hints) anywhere in
 a statement with NY004. Plain PostgreSQL routes also refuse `/*@ ... */` hints;
 ordinary comments remain accepted. See [SQL support](site/docs/sql.html#spanner-hints)
 and the [pre-existing ordering residual](site/docs/limitations.html#spanner-ordering).
+
+Native Spanner `Read` and `StreamingRead` support secondary indexes, including
+the Go SDK's `ReadUsingIndex` and `ReadRowUsingIndex`, when the trusted snapshot
+resolves exactly one ordinary `INDEX` and every effective ordering key is Show
+in the effective policy without JSON path filtering. The declared index keys plus any missing base-table
+primary-key columns must all resolve; missing key/primary-key metadata refuses.
+Plain index equality, prefixes, ranges and all-keys reads pass through unchanged.
+Spanner still enforces its index coverage and normal Read key/column requirements.
+Blind and masked output columns still use normal tokenization and masking,
+including the default mask for unlisted columns in Tokenize policies.
+Protected index keys refuse with NY004 even for full-key token equality; this
+implementation does not decrypt protected index keys. Unknown, ambiguous,
+search, vector and other non-ordinary indexes also refuse before forwarding.
+Admission, session ownership, transactions, partition/data-boost refusals and
+result-release fences use the existing read path. Audit labels remain
+`Read table=... columns=...` (neither index names nor key values); allowed records
+count released rows/tokens and preflight refusals release zero. Run benign SDK
+acceptance from this crate with Docker, Go, Bash, Python and curl available:
+
+```bash
+NUNYA_D2_WORK=/your/task/output NUNYA_D2_CONTAINER=your-unique-name \
+NUNYA_D2_NUNYA=/path/to/nunya bash harness/spanner/d2.sh index
+```
+
+Outputs live under that work folder and the harness deletes its own emulator on exit.
 
 Catalog discovery defaults to off on every route. Set top-level
 `schema_discovery = true` and restart for the fixed names/structure subset.

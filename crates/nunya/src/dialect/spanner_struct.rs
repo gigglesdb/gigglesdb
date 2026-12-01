@@ -11,7 +11,7 @@ use googleapis_tonic_google_spanner_v1::google::spanner::v1::{KeySet, Mutation, 
 /// Location of a parameter in its original structured request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValuePosition {
-    /// A primary-key part of a read.
+    /// A primary- or secondary-index key part of a read.
     Key {
         /// Key index.
         key: usize,
@@ -110,11 +110,11 @@ fn keys(
     out: &mut Lowered,
     set: &KeySet,
     table: &Relation,
+    key_names: &[String],
     policy: &Policy,
     delete: bool,
 ) -> Result<(), Refusal> {
-    let pk = table
-        .primary_key
+    let pk = key_names
         .iter()
         .map(|name| column(table, name))
         .collect::<Result<Vec<_>, _>>()?;
@@ -184,10 +184,25 @@ pub fn lower_read(
             "partitioned read unsupported",
         ));
     }
-    if !req.index.is_empty() {
-        return Err(refuse());
-    }
     let table = table(snapshot, &req.table)?;
+    let index_keys;
+    let key_names = if req.index.is_empty() {
+        &table.primary_key
+    } else {
+        index_keys = snapshot.spanner_index_keys(table, &req.index).ok_or_else(refuse)?;
+        // A secondary index determines ordering even for all/prefix reads and
+        // ties on its declared keys. Refuse every protected effective key,
+        // including equality requests, rather than leaking that ordering.
+        for key in &index_keys {
+            let column = reference(table, column(table, key)?);
+            if policy.treatment(&column) != Some(&Treatment::Show)
+                || policy.json_filter(&column).is_some()
+            {
+                return Err(refuse());
+            }
+        }
+        &index_keys
+    };
     let mut out = empty(StatementKind::Select);
     for name in &req.columns {
         let col = column(table, name)?;
@@ -212,6 +227,7 @@ pub fn lower_read(
         &mut out,
         req.key_set.as_ref().ok_or_else(refuse)?,
         table,
+        key_names,
         policy,
         false,
     )?;
@@ -238,6 +254,7 @@ pub fn lower_mutation(
                 &mut out,
                 d.key_set.as_ref().ok_or_else(refuse)?,
                 table,
+                &table.primary_key,
                 policy,
                 true,
             )?;
@@ -381,6 +398,108 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+    fn index_fixture() -> (Snapshot, Policy, ReadRequest) {
+        let (mut snapshot, mut policy) = fixture();
+        snapshot.relations[0].primary_key = vec!["Name".into()];
+        policy.columns.insert(reference(&snapshot.relations[0], &snapshot.relations[0].columns[1]), Treatment::Show);
+        snapshot.spanner_indexes.push(crate::schema::SpannerIndex {
+            schema: "".into(), table: "Users".into(), name: "ByName".into(),
+            index_type: "INDEX".into(), key_columns: vec!["Name".into()], null_filtered: false,
+        });
+        let mut req = request();
+        req.index = "bYnAmE".into();
+        (snapshot, policy, req)
+    }
+    #[test]
+    fn plain_index_reads_allow_equality_prefix_ranges_and_all_with_protected_outputs() {
+        let (snapshot, policy, mut req) = index_fixture();
+        let sets = [
+            KeySet { keys: vec![values(1)], ..Default::default() },
+            KeySet { keys: vec![values(0)], ..Default::default() },
+            KeySet { all: true, ..Default::default() },
+            KeySet { ranges: vec![googleapis_tonic_google_spanner_v1::google::spanner::v1::KeyRange {
+                start_key_type: Some(key_range::StartKeyType::StartClosed(values(1))),
+                end_key_type: Some(key_range::EndKeyType::EndOpen(values(0))),
+            }], ..Default::default() },
+        ];
+        for set in sets {
+            req.key_set = Some(set);
+            let lowered = lower_read(&req, &snapshot, &policy).unwrap();
+            assert!(lowered.positions.is_empty());
+            let plan = check(&lowered.stmt, &policy, &snapshot).unwrap();
+            assert!(plan.inputs.is_empty());
+            assert!(matches!(lowered.stmt.outputs[0].label, Label::Blind(_)));
+        }
+    }
+    #[test]
+    fn index_reads_refuse_protected_implicit_pk_and_default_mask_even_for_full_equality() {
+        let (mut snapshot, policy, mut req) = index_fixture();
+        snapshot.relations[0].primary_key = vec!["Email".into()];
+        assert_eq!(snapshot.spanner_index_keys(&snapshot.relations[0], &req.index).unwrap(), ["Name", "Email"]);
+        for set in [
+            KeySet { keys: vec![values(2)], ..Default::default() },
+            KeySet { keys: vec![values(1)], ..Default::default() },
+            KeySet { all: true, ..Default::default() },
+            KeySet { ranges: vec![googleapis_tonic_google_spanner_v1::google::spanner::v1::KeyRange {
+                start_key_type: Some(key_range::StartKeyType::StartClosed(values(1))),
+                end_key_type: Some(key_range::EndKeyType::EndOpen(values(0))),
+            }], ..Default::default() },
+        ] {
+            req.key_set = Some(set);
+            assert_eq!(lower_read(&req, &snapshot, &policy).unwrap_err().code, NyCode::NotAnalysable);
+        }
+        let (snapshot, mut policy, req) = index_fixture();
+        policy.columns.remove(&reference(&snapshot.relations[0], &snapshot.relations[0].columns[1]));
+        assert!(lower_read(&req, &snapshot, &policy).is_err());
+    }
+    #[test]
+    fn index_reads_refuse_missing_ambiguous_and_nonordinary_metadata() {
+        let (snapshot, policy, req) = index_fixture();
+        for kind in ["SEARCH", "VECTOR", "UNKNOWN"] {
+            let mut s = snapshot.clone();
+            s.spanner_indexes[0].index_type = kind.into();
+            assert!(lower_read(&req, &s, &policy).is_err());
+        }
+        for keys in [vec![], vec!["missing".into()], vec!["Name".into(), "NAME".into()]] {
+            let mut s = snapshot.clone();
+            s.spanner_indexes[0].key_columns = keys;
+            assert!(lower_read(&req, &s, &policy).is_err());
+        }
+        let mut s = snapshot.clone();
+        s.spanner_indexes.clear();
+        assert!(lower_read(&req, &s, &policy).is_err());
+        s = snapshot.clone();
+        s.spanner_indexes.push(s.spanner_indexes[0].clone());
+        assert!(lower_read(&req, &s, &policy).is_err());
+        s = snapshot.clone();
+        s.relations[0].primary_key.clear();
+        assert!(lower_read(&req, &s, &policy).is_err());
+        s = snapshot.clone();
+        let duplicate = s.relations[0].columns[1].clone();
+        s.relations[0].columns.push(duplicate);
+        assert!(lower_read(&req, &s, &policy).is_err());
+        let mut req = req;
+        req.key_set.as_mut().unwrap().keys = vec![values(2)];
+        assert!(lower_read(&req, &snapshot, &policy).is_err());
+    }
+    #[test]
+    fn index_keys_require_show_without_json_filters() {
+        let (snapshot, policy, req) = index_fixture();
+        let key = reference(&snapshot.relations[0], &snapshot.relations[0].columns[1]);
+        for treatment in [
+            Treatment::Blind { domain: DomainName("name".into()) },
+            Treatment::Masked { placeholder: None },
+        ] {
+            let mut policy = policy.clone();
+            policy.columns.insert(key.clone(), treatment);
+            assert!(lower_read(&req, &snapshot, &policy).is_err());
+        }
+        let mut policy = policy;
+        policy.json_filters.insert(key, crate::policy::JsonColumnFilter {
+            rules: vec![], mode: crate::json::filter::JsonMode::Show,
+        });
+        assert!(lower_read(&req, &snapshot, &policy).is_err());
     }
     #[test]
     fn mutation_commit_timestamp_is_generated_only_for_timestamp_columns() {

@@ -4,9 +4,9 @@ set -euo pipefail
 scenarios=()
 for scenario in "$@"; do
   case "$scenario" in
-    resume|stream|probe|commit) scenarios+=("$scenario") ;;
-    all) scenarios+=(probe resume stream commit) ;;
-    *) echo 'FAIL setup arguments expected-resume-stream-probe-commit-or-all'; exit 1 ;;
+    resume|stream|probe|commit|index) scenarios+=("$scenario") ;;
+    all) scenarios+=(probe resume stream commit index) ;;
+    *) echo 'FAIL setup arguments expected-resume-stream-probe-commit-index-or-all'; exit 1 ;;
   esac
 done
 [[ ${#scenarios[@]} != 0 ]] || { echo 'FAIL setup arguments missing-scenario'; exit 1; }
@@ -199,6 +199,33 @@ for scenario in "${expanded[@]}"; do
   } >"$NUNYA_D2_REVOKE"
   chmod 0700 "$NUNYA_D2_REVOKE"
   case "$scenario" in
+    index)
+      stage=index
+      "$run/client.exe" index
+      stage=audit
+      python - "$run" "$scenario_session" <<'PY'
+import json, pathlib, sys
+run, session = pathlib.Path(sys.argv[1]), sys.argv[2]
+records = []
+for path in run.glob('serve-*.log'):
+    for line in path.read_text(encoding='utf-8').splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get('session') == session and r.get('kind') == 'statement':
+            records.append(r)
+allowed = [r for r in records if r.get('outcome') == 'allowed']
+refused = [r for r in records if r.get('outcome') == 'NY004']
+ok = (sum(r['rows'] for r in allowed) == 11
+      and sum(len(r['tokens']) for r in allowed) == 11
+      and len(refused) == 2
+      and all(r['rows'] == 0 and r['tokens'] == [] for r in refused)
+      and all(r['statement'] == 'Read table=Customers columns=Email,Phone' for r in records))
+print(f'{"PASS" if ok else "FAIL"} index audit released-rows=11 token-records=11 refusals=2 keys-omitted')
+sys.exit(0 if ok else 1)
+PY
+      ;;
     probe)
       stage=probe
       "$run/client.exe" probe
