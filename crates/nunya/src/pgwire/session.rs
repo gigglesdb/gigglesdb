@@ -28,7 +28,7 @@ mod extended;
 use extended::{Pending, Portal, Prepared};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 fn failure(code: NyCode) -> Refusal {
@@ -120,9 +120,20 @@ fn is_statement_refusal(code: NyCode) -> bool {
         NyCode::NotAnalysable | NyCode::BlindOperation | NyCode::MaskedExpression | NyCode::SchemaStale
     )
 }
+fn discovery_fields(result: &crate::dialect::pg::psql::ResultSet, formats: &[i16]) -> Result<Vec<FieldDescription>, Refusal> {
+    result.names.iter().enumerate().map(|(i, name)| Ok(FieldDescription {
+        name: name.clone(), table_oid: 0, column_attr: 0, type_oid: 25,
+        type_size: -1, type_modifier: -1, format: format_at(formats, i, result.names.len())?,
+    })).collect()
+}
+fn discovery_rows(rows: &[Vec<Option<String>>]) -> Vec<Backend> {
+    rows.iter().map(|row| Backend::DataRow(row.iter().map(|v| v.as_ref().map(|v| v.as_bytes().to_vec())).collect())).collect()
+}
 
 /// Socket-independent simple and extended protocol state with ordered responses.
 pub struct Session {
+    // Socket-batch state survives nested deferred/local response aggregation.
+    batch_has_rows: AtomicBool,
     ctx: Arc<GatewayContext>,
     release: Arc<ReleaseSlot>,
     pinned_path: Vec<String>,
@@ -158,6 +169,24 @@ pub struct Session {
     end_requested: Option<crate::state::registry::EndReason>,
 }
 impl Session {
+    fn discovery(&self, sql: &str, snapshot: &crate::schema::Snapshot) -> Option<crate::dialect::pg::psql::ResultSet> {
+        if self.ctx.lowering.schema_discovery && !snapshot.spanner_pg {
+            crate::dialect::pg::psql::query(sql, snapshot)
+        } else { None }
+    }
+    fn discovery_release(&mut self, sql: &str, rows: usize, policy: Arc<Policy>, epoch: u64, plan: RewritePlan) -> Result<(), Refusal> {
+        // Never overwrite the fence protecting earlier rows in this unsent batch.
+        if self.batch_has_rows.load(Ordering::Relaxed) { return Err(failure(NyCode::NotAnalysable)); }
+        let mut active = Active { plan, kind: StatementKind::Select, record: self.record(sql, Outcome::Allowed), policy, epoch, described: true };
+        active.record.rows = u64::try_from(rows).map_err(|_| protocol())?;
+        check_release(&self.ctx, &self.release, &mut active)?;
+        self.ctx.readlog.write(&active.record)?;
+        if rows != 0 { self.batch_has_rows.store(true, Ordering::Relaxed); }
+        Ok(())
+    }
+    fn track_rows(&self, client: &[Backend]) {
+        if client.iter().any(|m| matches!(m, Backend::DataRow(_))) { self.batch_has_rows.store(true, Ordering::Relaxed); }
+    }
     /// Construct an authenticated session with independently derived scope keys.
     pub fn new(
         ctx: Arc<GatewayContext>,
@@ -170,6 +199,7 @@ impl Session {
         let pinned_path = ctx.snapshot.read().unwrap_or_else(std::sync::PoisonError::into_inner).search_path.clone();
         let release = ctx.fence.register();
         Self {
+            batch_has_rows: AtomicBool::new(false),
             release,
             pinned_path,
             snapshot_cache: None,
@@ -205,6 +235,7 @@ impl Session {
     /// Finish handing the current release batch to the agent socket.
     pub(crate) fn release_done(&self) {
         self.release.end();
+        self.batch_has_rows.store(false, Ordering::Relaxed);
     }
     #[cfg(test)]
     fn snapshot(&mut self) -> Result<Arc<crate::schema::Snapshot>, Refusal> {
@@ -242,6 +273,7 @@ impl Session {
             || self.pending.iter().any(|pending| match pending {
                 Pending::Execute(active, _) => indeterminate(active),
                 Pending::Local(_)
+                | Pending::Discovery(..)
                 | Pending::Ack(..)
                 | Pending::Hidden(_)
                 | Pending::RefusalError
@@ -405,6 +437,11 @@ impl Session {
     }
     /// Consume an agent request without performing network I/O.
     pub fn frontend(&mut self, msg: Frontend) -> Actions {
+        let out = self.frontend_inner(msg);
+        self.track_rows(&out.client);
+        out
+    }
+    fn frontend_inner(&mut self, msg: Frontend) -> Actions {
         if matches!(msg, Frontend::Terminate) {
             return Actions {
                 close: true,
@@ -550,6 +587,14 @@ impl Session {
                 .metrics
                 .statements_allowed
                 .fetch_add(statements.len() as u64, Ordering::Relaxed);
+            if let Some(result) = self.discovery(sql, &snapshot) {
+                self.discovery_release(sql, result.rows.len(), policy.clone(), epoch, plans[0].clone())?;
+                let mut client = vec![Backend::RowDescription(discovery_fields(&result, &[])? )];
+                client.extend(discovery_rows(&result.rows));
+                client.push(Backend::CommandComplete(format!("SELECT {}", result.rows.len())));
+                client.push(self.ready());
+                return Ok(Some(Actions { client, ..Actions::default() }));
+            }
             if noops != 0 {
                 // application_name is deliberately local: ParameterStatus stays unchanged.
                 let mut client = Vec::new();
@@ -663,6 +708,11 @@ impl Session {
     }
     /// Consume an upstream response, sanitizing every data-bearing result.
     pub fn backend(&mut self, msg: Backend) -> Actions {
+        let out = self.backend_inner(msg);
+        self.track_rows(&out.client);
+        out
+    }
+    fn backend_inner(&mut self, msg: Backend) -> Actions {
         if self.end_requested.is_some() {
             return Actions::default();
         }
@@ -689,6 +739,7 @@ impl Session {
         let result = self.response(msg);
         match result {
             Ok(client) => {
+                self.track_rows(&client);
                 let mut out = Actions {
                     client,
                     ..Actions::default()
@@ -3620,6 +3671,227 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn psql_local_simple_and_extended_are_gated_and_never_forwarded() {
+        let sql = crate::dialect::pg::psql::test_query(usize::MAX);
+        for enabled in [false, true] {
+            let mut f = Fixture::new();
+            Arc::get_mut(&mut f.ctx).unwrap().lowering.schema_discovery = enabled;
+            let mut s = f.session();
+            let out = s.frontend(Frontend::Query(sql.into()));
+            assert!(out.upstream.is_empty());
+            if !enabled { assert_eq!(code(&out), "NY004"); } else {
+                assert!(matches!(out.client.as_slice(), [Backend::RowDescription(_), Backend::DataRow(_), Backend::CommandComplete(_), Backend::ReadyForQuery(_)]));
+                assert_eq!(f.records.lock().unwrap().last(), Some(&(1, 0)));
+            }
+            let mut s = f.session();
+            let out = s.frontend(Frontend::Parse { name: "s".into(), query: sql.into(), param_types: vec![] });
+            assert!(out.upstream.is_empty());
+            if !enabled { assert_eq!(code(&out), "NY004"); continue; }
+            assert!(matches!(out.client.as_slice(), [Backend::ParseComplete]));
+            let out = s.frontend(Frontend::Describe { kind: b'S', name: "s".into() });
+            assert!(out.upstream.is_empty());
+            assert!(matches!(out.client.as_slice(), [Backend::ParameterDescription(_), Backend::RowDescription(_)]));
+            let out = s.frontend(Frontend::Bind { portal: "p".into(), statement: "s".into(), param_formats: vec![], params: vec![], result_formats: vec![1] });
+            assert!(out.upstream.is_empty());
+            assert!(matches!(out.client.as_slice(), [Backend::BindComplete]));
+            let out = s.frontend(Frontend::Describe { kind: b'P', name: "p".into() });
+            let [Backend::RowDescription(fields)] = out.client.as_slice() else { panic!("expected fields") };
+            assert!(fields.iter().all(|f| f.type_oid == 25 && f.format == 1));
+            let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+            assert!(out.upstream.is_empty());
+            assert!(matches!(out.client.as_slice(), [Backend::DataRow(_), Backend::CommandComplete(tag)] if tag == "SELECT 1"));
+            assert_eq!(f.records.lock().unwrap().last(), Some(&(1, 0)));
+            s.release_done();
+            let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+            assert!(matches!(out.client.as_slice(), [Backend::CommandComplete(tag)] if tag == "SELECT 0"));
+        }
+    }
+    fn psql_prepare(s: &mut Session) {
+        let out = s.frontend(Frontend::Parse { name: "s".into(), query: crate::dialect::pg::psql::test_query(usize::MAX).into(), param_types: vec![] });
+        assert!(matches!(out.client.as_slice(), [Backend::ParseComplete]));
+        let out = s.frontend(Frontend::Bind { portal: "p".into(), statement: "s".into(), param_formats: vec![], params: vec![], result_formats: vec![] });
+        assert!(matches!(out.client.as_slice(), [Backend::BindComplete]));
+    }
+    #[test]
+    fn psql_local_portal_limits_and_snapshot_drift() {
+        let mut f = Fixture::new();
+        Arc::get_mut(&mut f.ctx).unwrap().lowering.schema_discovery = true;
+        let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+        let mut more = snapshot.relations[0].clone();
+        more.name = "more".into();
+        snapshot.relations.push(more);
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+        let mut s = f.session();
+        psql_prepare(&mut s);
+        let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 1 });
+        assert!(out.upstream.is_empty());
+        assert!(matches!(out.client.as_slice(), [Backend::DataRow(_), Backend::PortalSuspended]));
+        s.release_done();
+        let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 1 });
+        assert!(matches!(out.client.as_slice(), [Backend::DataRow(_), Backend::CommandComplete(tag)] if tag == "SELECT 2"));
+        assert_eq!(f.records.lock().unwrap().iter().map(|r| r.0).sum::<u64>(), 2);
+        let mut s = f.session();
+        psql_prepare(&mut s);
+        let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+        snapshot.relations.pop();
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+        let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+        assert_eq!(code(&out), "NY008");
+        assert!(out.upstream.is_empty());
+        assert!(!out.client.iter().any(|m| matches!(m, Backend::DataRow(_))));
+    }
+    #[test]
+    fn psql_queued_local_rows_recheck_at_actual_drain() {
+        for guard in ["healthy", "revoked", "tightened", "stale", "quota", "audit", "snapshot", "upstream-error"] {
+            let mut f = Fixture::new();
+            let now = Arc::new(std::sync::atomic::AtomicU64::new(100));
+            let clock = now.clone();
+            let ctx = Arc::get_mut(&mut f.ctx).unwrap();
+            ctx.lowering.schema_discovery = true;
+            ctx.clock = Arc::new(move || clock.load(Ordering::Relaxed));
+            let mut s = f.session();
+            psql_prepare(&mut s);
+            let out = s.frontend(Frontend::Parse { name: "upstream".into(), query: "SELECT value FROM items".into(), param_types: vec![] });
+            assert!(!out.upstream.is_empty());
+            let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+            assert!(out.upstream.is_empty());
+            assert!(out.client.is_empty());
+            assert!(f.records.lock().unwrap().iter().all(|r| r.0 == 0));
+            // The socket loop ends an empty batch while the upstream response is pending.
+            s.release_done();
+            match guard {
+                "revoked" => f.ctx.authority.revoke(s.session, crate::state::model::EndReason::AdminRevoked).unwrap(),
+                "tightened" => {
+                    let mut current = f.ctx.policy.write().unwrap();
+                    let old = current.clone();
+                    let mut next = (**current).clone();
+                    next.retired_domains.insert(DomainName("retired".into()));
+                    *current = Arc::new(next);
+                    f.ctx.fence.publish(&old, &current);
+                }
+                "stale" => now.store(201, Ordering::Relaxed),
+                "quota" => f.quota_empty.store(true, Ordering::Relaxed),
+                "audit" => f.fail.store(true, Ordering::Relaxed),
+                "snapshot" => {
+                    let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+                    snapshot.relations.clear();
+                    *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+                }
+                _ => {}
+            }
+            let out = s.backend(if guard == "upstream-error" { Backend::ErrorResponse(vec![(b'C', "42601".into())]) } else { Backend::ParseComplete });
+            if guard == "healthy" {
+                assert!(!out.close);
+                assert!(matches!(out.client.as_slice(), [Backend::ParseComplete, Backend::DataRow(_), Backend::CommandComplete(_)]));
+                assert_eq!(f.records.lock().unwrap().last(), Some(&(1, 0)));
+                // Rows returned by drain carry a live fence until the socket ends this batch.
+                let old = f.ctx.policy.read().unwrap().clone();
+                let mut next = (*old).clone();
+                next.retired_domains.insert(DomainName("retired".into()));
+                let epoch = f.ctx.fence.publish(&old, &next).unwrap();
+                assert_eq!(f.ctx.fence.lagging(epoch), 1);
+                s.release_done();
+                assert_eq!(f.ctx.fence.lagging(epoch), 0);
+            } else {
+                assert!(!out.client.iter().any(|m| matches!(m, Backend::DataRow(_))), "{guard}");
+                assert!(out.client.iter().any(|m| matches!(m, Backend::ErrorResponse(_))), "{guard}");
+                assert!(f.records.lock().unwrap().iter().all(|r| r.0 == 0), "{guard}");
+                if guard != "upstream-error" { assert!(out.close, "{guard}"); }
+            }
+        }
+    }
+    #[test]
+    fn psql_conservative_batch_guard_preserves_prior_rows_fence() {
+        for aggregation in ["queued", "deferred", "forwarded"] {
+            let mut f = Fixture::new();
+            Arc::get_mut(&mut f.ctx).unwrap().lowering.schema_discovery = true;
+            let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+            let mut more = snapshot.relations[0].clone();
+            more.name = "more".into();
+            snapshot.relations.push(more);
+            *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+            let mut s = f.session();
+            psql_prepare(&mut s);
+            let mut earlier_epoch = None;
+            let out = if aggregation == "deferred" {
+                s.frontend(Frontend::Sync);
+                for _ in 0..2 {
+                    let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 1 });
+                    assert!(out.client.is_empty());
+                }
+                s.release_done();
+                s.backend(Backend::ReadyForQuery(b'I'))
+            } else {
+                s.frontend(Frontend::Parse { name: "u".into(), query: "SELECT value FROM items".into(), param_types: vec![] });
+                if aggregation == "queued" {
+                    for _ in 0..2 {
+                        let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 1 });
+                        assert!(out.client.is_empty());
+                    }
+                    s.release_done();
+                    s.backend(Backend::ParseComplete)
+                } else {
+                    s.backend(Backend::ParseComplete);
+                    s.frontend(Frontend::Bind { portal: "up".into(), statement: "u".into(), param_formats: vec![], params: vec![], result_formats: vec![] });
+                    s.backend(Backend::BindComplete);
+                    s.frontend(Frontend::Execute { portal: "up".into(), max_rows: 0 });
+                    s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 1 });
+                    s.backend(Backend::RowDescription(vec![field()]));
+                    let row = s.backend(Backend::DataRow(vec![Some(b"fixture-value".to_vec())]));
+                    assert!(row.client.iter().any(|m| matches!(m, Backend::DataRow(_))));
+                    // The earlier forwarded row still belongs to this unsent socket batch.
+                    let old = f.ctx.policy.read().unwrap().clone();
+                    let mut next = (*old).clone();
+                    next.retired_domains.insert(DomainName("retired".into()));
+                    earlier_epoch = f.ctx.fence.publish(&old, &next);
+                    s.backend(Backend::CommandComplete("SELECT 1".into()))
+                }
+            };
+            assert!(out.close, "{aggregation}");
+            assert_eq!(out.client.iter().filter(|m| matches!(m, Backend::DataRow(_))).count(), usize::from(aggregation != "forwarded"), "{aggregation}");
+            assert!(out.client.iter().any(|m| matches!(m, Backend::ErrorResponse(_))), "{aggregation}");
+            if let Some(epoch) = earlier_epoch { assert_eq!(f.ctx.fence.lagging(epoch), 1, "earlier forwarded fence was overwritten"); }
+            let old = f.ctx.policy.read().unwrap().clone();
+            let mut next = (*old).clone();
+            next.retired_domains.insert(DomainName("retired-again".into()));
+            let epoch = f.ctx.fence.publish(&old, &next).unwrap();
+            assert_eq!(f.ctx.fence.lagging(epoch), 1, "{aggregation}");
+            s.release_done();
+            assert_eq!(f.ctx.fence.lagging(epoch), 0, "{aggregation}");
+        }
+    }
+    #[test]
+    fn psql_local_guards_refuse_before_any_rows() {
+        for extended in [false, true] {
+            for guard in ["audit", "quota", "stale", "revoked", "aborted", "spanner", "multi"] {
+                let mut f = Fixture::new();
+                Arc::get_mut(&mut f.ctx).unwrap().lowering.schema_discovery = true;
+                let now = Arc::new(std::sync::atomic::AtomicU64::new(100));
+                let clock = now.clone();
+                Arc::get_mut(&mut f.ctx).unwrap().clock = Arc::new(move || clock.load(Ordering::Relaxed));
+                let mut s = f.session();
+                if extended { psql_prepare(&mut s); }
+                match guard {
+                    "audit" => f.fail.store(true, Ordering::Relaxed),
+                    "quota" => f.quota_empty.store(true, Ordering::Relaxed),
+                    "stale" => { now.store(201, Ordering::Relaxed); }
+                    "revoked" => f.ctx.authority.revoke(s.session, crate::state::model::EndReason::AdminRevoked).unwrap(),
+                    "aborted" => { s.status = b'T'; s.aborted = true; }
+                    "spanner" => { let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone(); snapshot.spanner_pg = true; *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot); }
+                    _ => {}
+                }
+                let sql = format!("{}{}", crate::dialect::pg::psql::test_query(usize::MAX), if guard == "multi" { " SELECT value FROM items" } else { "" });
+                let out = if extended && guard == "multi" {
+                    s.frontend(Frontend::Parse { name: "x".into(), query: sql, param_types: vec![] })
+                } else if extended { s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 }) }
+                else { s.frontend(Frontend::Query(sql)) };
+                assert!(out.upstream.is_empty(), "{guard} extended={extended}");
+                assert!(!out.client.iter().any(|m| matches!(m, Backend::DataRow(_))), "{guard} extended={extended}");
+                assert!(out.client.iter().any(|m| matches!(m, Backend::ErrorResponse(_))), "{guard} extended={extended}");
+            }
+        }
+    }
     #[test]
     fn schema_discovery_is_gated_in_simple_and_extended_paths() {
         for enabled in [false, true] {

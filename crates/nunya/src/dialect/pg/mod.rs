@@ -16,6 +16,7 @@ mod lexer;
 mod json_extract;
 mod scope;
 mod select;
+pub(crate) mod psql;
 #[cfg(test)]
 mod tests;
 /// PostgreSQL lowering entry point.
@@ -274,6 +275,11 @@ impl Lowering for DiscoveryPgLowering {
         policy: &Policy,
         _param_types: &[Option<ColumnType>],
     ) -> Result<Vec<ResolvedStatement>> {
+        if self.schema_discovery && !snapshot.spanner_pg
+            && let Some(result) = psql::query(sql, snapshot)
+        {
+            return Ok(vec![result.statement(sql)]);
+        }
         if let Some(statement) = crate::dialect::discovery::pg(sql, self.schema_discovery, snapshot.spanner_pg)? {
             return Ok(vec![statement]);
         }

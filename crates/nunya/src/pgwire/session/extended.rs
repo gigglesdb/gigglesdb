@@ -3,6 +3,7 @@ use super::*;
 use crate::value::ColumnType;
 #[derive(Clone)]
 pub(super) struct Prepared {
+    discovery: Option<crate::dialect::pg::psql::ResultSet>,
     empty_query: bool,
     generation: [u8; 16],
     plan: RewritePlan,
@@ -19,6 +20,7 @@ pub(super) struct Prepared {
 }
 #[derive(Clone)]
 pub(super) struct Portal {
+    discovery_offset: usize,
     generation: [u8; 16],
     prepared: Prepared,
     formats: Vec<i16>,
@@ -31,6 +33,7 @@ pub(super) enum AckSource {
 }
 pub(super) enum Pending {
     Local(Actions),
+    Discovery(Prepared, usize, usize, bool),
     Ack(u8, String, [u8; 16], AckSource),
     Hidden(u8),
     RefusalError,
@@ -71,17 +74,32 @@ impl Prepared {
         Ok(())
     }
     pub(super) fn local(&self) -> bool {
-        self.empty_query || self.plan.tokenize.is_some() || matches!(self.kind, StatementKind::SessionNoop { .. })
+        self.discovery.is_some() || self.empty_query || self.plan.tokenize.is_some() || matches!(self.kind, StatementKind::SessionNoop { .. })
     }
 }
 impl Session {
     fn drain_local(&mut self, out: &mut Actions) {
-        while matches!(
+        while !out.close && matches!(
             self.pending.front(),
-            Some(Pending::Local(_) | Pending::Ack(_, _, _, AckSource::Local))
+            Some(Pending::Local(_) | Pending::Discovery(..) | Pending::Ack(_, _, _, AckSource::Local))
         ) {
             match self.pending.pop_front() {
+                Some(Pending::Discovery(p, start, end, exhausted)) if !self.discard_result => {
+                    match self.discovery_batch(&p, start, end, exhausted) {
+                        Ok(client) => out.client.extend(client),
+                        Err(error) => {
+                            // Requests may already be forwarded past this queued release.
+                            // Close rather than release later results under obsolete authority.
+                            let refused = self.refuse(&p.sql, &error, false);
+                            out.client.extend(refused.client);
+                            out.close = true;
+                            self.pending.clear();
+                        }
+                    }
+                }
+                Some(Pending::Discovery(..)) => {}
                 Some(Pending::Local(local)) if !self.discard_result || local.close => {
+                    self.track_rows(&local.client);
                     if self.status == b'T'
                         && local.client.iter().any(|m| matches!(m, Backend::ErrorResponse(_)))
                     {
@@ -106,6 +124,28 @@ impl Session {
                 _ => unreachable!(),
             }
         }
+    }
+    fn discovery_batch(&mut self, p: &Prepared, start: usize, end: usize, exhausted: bool) -> Result<Vec<Backend>, Refusal> {
+        // This runs at the front of the response queue, never when Execute merely enqueues it.
+        self.statement_revision = p.policy_revision.clone();
+        self.admit()?;
+        self.admit_readlog()?;
+        let (current, _, snapshot) = self.ctx.policy_and_snapshot()?;
+        if crate::policy::fence::tightens(&p.policy, &current) { return Err(failure(NyCode::SchemaStale)); }
+        let snapshot = self.pin_snapshot(snapshot)?;
+        if (self.ctx.clock)().saturating_sub(snapshot.taken_at_unix_ms) > p.policy.snapshot_max_age_ms {
+            return Err(failure(NyCode::SchemaStale));
+        }
+        if self.aborted { return Err(failure(NyCode::StatementNotAllowed)); }
+        let result = p.discovery.as_ref().ok_or_else(protocol)?;
+        if self.discovery(&p.sql, &snapshot).as_ref().is_none_or(|current| current.names != result.names || current.rows != result.rows) {
+            return Err(failure(NyCode::SchemaStale));
+        }
+        self.discovery_release(&p.sql, end - start, p.policy.clone(), p.epoch, p.plan.clone())?;
+        self.ctx.metrics.statements_allowed.fetch_add(1, Ordering::Relaxed);
+        let mut client = discovery_rows(&result.rows[start..end]);
+        client.push(if end < result.rows.len() { Backend::PortalSuspended } else { Backend::CommandComplete(format!("SELECT {}", if exhausted { 0 } else { result.rows.len() })) });
+        Ok(client)
     }
     fn local_ack(&mut self, tag: u8, name: String, generation: [u8; 16]) -> Actions {
         self.pending
@@ -182,7 +222,9 @@ impl Session {
             return Err(failure(NyCode::StatementNotAllowed));
         }
         let plan = ir::check::check(statement, &policy, &snapshot)?;
-        let rewritten = if matches!(statement.kind, StatementKind::SessionNoop { .. }) {
+        let discovery = self.discovery(sql, &snapshot);
+        if discovery.is_some() && !param_types.is_empty() { return Err(failure(NyCode::NotAnalysable)); }
+        let rewritten = if discovery.is_some() || matches!(statement.kind, StatementKind::SessionNoop { .. }) {
             String::new()
         } else {
             rewrite_literals(
@@ -232,6 +274,7 @@ impl Session {
             }
         }
         Ok(Prepared {
+            discovery,
             epoch,
             empty_query,
             generation: random::<16>()?,
@@ -420,6 +463,7 @@ impl Session {
                     self.portals.insert(
                         portal.clone(),
                         Portal {
+                            discovery_offset: 0,
                             generation,
                             prepared: p,
                             formats: result_formats.clone(),
@@ -465,7 +509,9 @@ impl Session {
                         if kind == b'S' {
                             client.push(Backend::ParameterDescription(p.param_types.clone()));
                         }
-                        if matches!(p.kind, StatementKind::SessionNoop { .. }) {
+                        if let Some(result) = &p.discovery {
+                            client.push(Backend::RowDescription(discovery_fields(result, &formats)?));
+                        } else if matches!(p.kind, StatementKind::SessionNoop { .. }) {
                             client.push(Backend::NoData);
                         } else {
                             client.push(Backend::RowDescription(vec![
@@ -519,7 +565,23 @@ impl Session {
                     if self.aborted && !recovery(&p.kind) {
                         return Err(failure(NyCode::StatementNotAllowed));
                     }
-                    if let StatementKind::SessionNoop { tag } = p.kind {
+                    if let Some(result) = &p.discovery {
+                        // Bind keeps a stable result for portal pagination; schema changes refuse it.
+                        if self.discovery(&p.sql, &snapshot).as_ref().is_none_or(|current| current.names != result.names || current.rows != result.rows) {
+                            stale_execute = true;
+                            return Err(failure(NyCode::SchemaStale));
+                        }
+                        let start = portal_state.discovery_offset;
+                        let end = if max_rows == 0 { result.rows.len() } else {
+                            start.saturating_add(usize::try_from(max_rows).map_err(|_| protocol())?).min(result.rows.len())
+                        };
+                        if let Some(saved) = self.portals.get_mut(&portal) {
+                            saved.discovery_offset = end;
+                            saved.exhausted = end == result.rows.len();
+                        }
+                        self.pending.push_back(Pending::Discovery(p, start, end, portal_state.exhausted));
+                        self.drain_local(&mut out);
+                    } else if let StatementKind::SessionNoop { tag } = p.kind {
                         // No ParameterStatus change: application_name remains the startup value.
                         self.ctx
                             .readlog
@@ -711,6 +773,7 @@ impl Session {
         let result = self.ext_response(msg);
         match result {
             Ok(client) => {
+                self.track_rows(&client);
                 let mut out = Actions {
                     client,
                     ..Actions::default()
@@ -839,6 +902,7 @@ impl Session {
                         }
                         Some(
                             Pending::Local(_)
+                            | Pending::Discovery(..)
                             | Pending::Hidden(_)
                             | Pending::RefusalError
                             | Pending::Describe(_, _, _)
@@ -1025,6 +1089,7 @@ mod treatment_tests {
         let mut current = planned.clone();
         current.columns.insert(column.clone(), crate::policy::Treatment::Show);
         let prepared = Prepared {
+            discovery: None,
             epoch: fixture.ctx.fence.epoch(),
             empty_query: false,
             generation: [0; 16],
