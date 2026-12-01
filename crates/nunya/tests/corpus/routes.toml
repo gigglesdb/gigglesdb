@@ -216,8 +216,20 @@ note = "quoted case preserved"
 
 [[case]]
 sql = "SELECT id FROM customers WHERE email=CAST($1 AS varchar(40))"
+expect = "NY002"
+note = "length-modified token cast could truncate decrypted text"
+
+[[case]]
+sql = "SELECT id FROM customers WHERE email=CAST($1 AS varchar)"
 expect = "allow"
-note = "implicit compatible cast"
+note = "unbounded varchar token cast preserves decrypted text"
+plan = { inputs = ["param:1:email"], outputs = ["pass"] }
+
+[[case]]
+sql = "SELECT id FROM customers WHERE email=$1::varchar"
+expect = "allow"
+note = "unbounded varchar shorthand token cast preserves decrypted text"
+plan = { inputs = ["param:1:email"], outputs = ["pass"] }
 
 [[case]]
 sql = "CREATE TABLE x(id int)"
