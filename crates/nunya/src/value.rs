@@ -103,6 +103,14 @@ impl ColumnType {
             Self::Other(..) => None,
         }
     }
+    /// Whether blind values use authenticated temporal text tokens.
+    pub fn is_temporal(&self) -> bool {
+        matches!(self, Self::Date | Self::Timestamp | Self::Timestamptz)
+    }
+    /// Client-facing token type; upstream values retain their column type.
+    pub fn token_type(&self) -> Self {
+        if self.is_temporal() { Self::Text } else { self.clone() }
+    }
     /// Whether this type is a supported text type.
     pub fn is_textual(&self) -> bool {
         matches!(self, Self::Text | Self::Varchar(_) | Self::Bpchar(_))

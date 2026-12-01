@@ -220,6 +220,17 @@ impl Session {
             }
             *slot = ty.pg_oid().ok_or_else(protocol)?;
         }
+        for input in &plan.inputs {
+            if let InputRewrite::DecryptParam { index, ty, .. } = input
+                && ty.is_temporal()
+            {
+                let oid = param_types.get((*index as usize).checked_sub(1).ok_or_else(protocol)?)
+                    .copied().ok_or_else(protocol)?;
+                if !matches!(oid, 0 | 25 | 1042 | 1043) {
+                    return Err(failure(NyCode::NotAnalysable));
+                }
+            }
+        }
         Ok(Prepared {
             epoch,
             empty_query,
@@ -320,6 +331,17 @@ impl Session {
                         out = self.local_ack(b'1', name, generation);
                     } else {
                         let rewritten = p.rewritten.clone();
+                        // Parse and Bind sent upstream must agree on the recovered
+                        // temporal type, even when the client declares a text OID.
+                        let mut param_types = param_types;
+                        param_types.resize(p.param_count as usize, 0);
+                        for input in &p.plan.inputs {
+                            if let InputRewrite::DecryptParam { index, ty, .. } = input
+                                && ty.is_temporal()
+                            {
+                                param_types[*index as usize - 1] = ty.pg_oid().ok_or_else(protocol)?;
+                            }
+                        }
                         self.prepared.insert(name.clone(), p);
                         self.pending.push_back(Pending::Ack(
                             b'1', name.clone(), generation, AckSource::Upstream,
@@ -551,7 +573,7 @@ impl Session {
                         } else if matches!(token, SqlValue::Null) {
                             vec![]
                         } else {
-                            values::encode_binary(ty, &token)?
+                            values::encode_binary(&ty.token_type(), &token)?
                         };
                         if let Some(saved) = self.portals.get_mut(&portal) {
                             saved.exhausted = true;
@@ -679,7 +701,7 @@ impl Session {
             name: "nunya_tokenize".into(),
             table_oid: 0,
             column_attr: 0,
-            type_oid: ty.pg_oid().ok_or_else(protocol)?,
+            type_oid: ty.token_type().pg_oid().ok_or_else(protocol)?,
             type_size: -1,
             type_modifier: -1,
             format: format_at(formats, 0, 1)?,
@@ -853,11 +875,20 @@ impl Session {
             (Pending::Ack(b'3', _, _, AckSource::Upstream), Backend::CloseComplete) => {
                 Backend::CloseComplete
             }
-            (Pending::Describe(_, parameter, _), Backend::ParameterDescription(oids))
+            (Pending::Describe(p, parameter, _), Backend::ParameterDescription(mut oids))
                 if *parameter =>
             {
                 *parameter = false;
                 done = false;
+                for input in &p.plan.inputs {
+                    if let InputRewrite::DecryptParam { index, ty, .. } = input
+                        && ty.is_temporal()
+                    {
+                        let oid = oids.get_mut(*index as usize - 1).ok_or_else(protocol)?;
+                        if Some(*oid) != ty.pg_oid() { return Err(failure(NyCode::NotAnalysable)); }
+                        *oid = 25;
+                    }
+                }
                 Backend::ParameterDescription(oids)
             }
             (Pending::Describe(p, false, formats), Backend::RowDescription(mut fields)) => {
@@ -965,6 +996,15 @@ pub(super) fn rewrite_fields(fields: &mut [FieldDescription], plan: &RewritePlan
     }
     validate_json_fields(fields, plan)?;
     for (field, output) in fields.iter_mut().zip(&plan.outputs) {
+        if let OutputRewrite::Tokenize { ty, .. } = output
+            && ty.is_temporal()
+        {
+            if Some(field.type_oid) != ty.pg_oid() {
+                return Err(failure(NyCode::NotAnalysable));
+            }
+            field.type_oid = 25;
+            field.type_size = -1;
+        }
         if !matches!(output, OutputRewrite::Pass) {
             field.type_modifier = -1;
         }

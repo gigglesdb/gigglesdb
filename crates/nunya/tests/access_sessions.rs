@@ -1649,9 +1649,10 @@ async fn spanner_explicit_tokenize_matches_blind_read() -> ServeResult<()> {
             if parameterized {
                 native_parameter(&mut request, "v", value, code);
             }
+            let output_code = if matches!(code, TypeCode::Date | TypeCode::Timestamp) { TypeCode::String } else { code };
             let token = native_tokenize_cell(
                 &client.execute_sql(request.clone()).await?.into_inner(),
-                code,
+                output_code,
             )?;
             assert!(&token == expected, "explicit token differs from blind read");
             if domain == "email" {
@@ -1670,7 +1671,7 @@ async fn spanner_explicit_tokenize_matches_blind_read() -> ServeResult<()> {
             }
             result.rows.push(prost_types::ListValue { values });
             assert!(
-                &native_tokenize_cell(&result, code)? == expected,
+                &native_tokenize_cell(&result, output_code)? == expected,
                 "streaming explicit token differs from blind read",
             );
         }

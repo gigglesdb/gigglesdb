@@ -12,6 +12,7 @@ pub mod fpe;
 pub mod keys;
 /// Text token support.
 pub mod text;
+mod temporal;
 /// Route-local retired domains, loaded with policy::bindings::load_retired.
 pub type RetiredDomains = std::collections::BTreeSet<DomainName>;
 
@@ -134,7 +135,7 @@ pub trait TokenCodec {
         retired: &RetiredDomains,
     ) -> Result<SqlValue, Refusal> {
         check_expected_not_retired(retired, domain)?;
-        if ty.is_textual()
+        if (ty.is_textual() || ty.is_temporal())
             && let SqlValue::Text(token) = v {
                 check_not_retired(retired, token)?;
             }
@@ -165,6 +166,9 @@ impl StandardCodec {
         use crate::error::NyCode;
         if matches!(v, SqlValue::Null) {
             return Ok(SqlValue::Null);
+        }
+        if ty.is_temporal() {
+            return temporal::convert(keys, domain, ty, range, v, decode);
         }
         let matched = match ty {
             ColumnType::Text | ColumnType::Varchar(_) | ColumnType::Bpchar(_) => {
@@ -229,6 +233,36 @@ impl TokenCodec for StandardCodec {
 mod tests {
     use super::*;
     use crate::error::NyCode;
+    #[test]
+    fn temporal_tokens_are_authenticated_text() {
+        let keys = ScopeKeys::new([8; 32]);
+        let domain = DomainName("temporal".into());
+        for (ty, plain) in [
+            (ColumnType::Date, SqlValue::Date(8766)),
+            (ColumnType::Timestamp, SqlValue::Timestamp(757_382_400_775_183)),
+            (ColumnType::Timestamptz, SqlValue::Timestamptz(757_382_400_775_183)),
+        ] {
+            let token = StandardCodec.encode(&keys, &domain, &ty, None, &plain).unwrap();
+            assert!(matches!(&token, SqlValue::Text(s) if s.starts_with("tok_temporal_")), "JS drivers must receive a string, never a Date");
+            assert_eq!(StandardCodec.decode(&keys, &domain, &ty, None, &token).unwrap(), plain);
+            assert_eq!(StandardCodec.decode(&keys, &domain, &ty, None, &plain).unwrap_err().code, NyCode::TokenNotValid);
+            assert_eq!(StandardCodec.decode(&ScopeKeys::new([9; 32]), &domain, &ty, None, &token).unwrap_err().code, NyCode::TokenNotValid);
+            let other_ty = if ty == ColumnType::Date { ColumnType::Timestamp } else { ColumnType::Date };
+            assert_eq!(StandardCodec.decode(&keys, &domain, &other_ty, None, &token).unwrap_err().code, NyCode::TokenNotValid);
+            // Previously issued FPE values are deliberately refused, even exact ones.
+            let legacy = fpe::convert(&keys, &domain, &ty, None, &plain, false).unwrap();
+            assert_eq!(StandardCodec.decode(&keys, &domain, &ty, None, &legacy).unwrap_err().code, NyCode::TokenNotValid);
+            let mut retired = RetiredDomains::new();
+            retired.insert(domain.clone());
+            assert_eq!(StandardCodec.decode_checked(&keys, &domain, &ty, None, &token, &retired).unwrap_err().code, NyCode::TokenOutsideDomain);
+            assert_eq!(StandardCodec.encode(&keys, &domain, &ty, None, &SqlValue::Null).unwrap(), SqlValue::Null);
+            assert_eq!(StandardCodec.decode(&keys, &domain, &ty, None, &SqlValue::Null).unwrap(), SqlValue::Null);
+            let SqlValue::Text(mut corrupted) = token else { unreachable!() };
+            let last = corrupted.pop().unwrap();
+            corrupted.push(if last == 'a' { 'b' } else { 'a' });
+            assert_eq!(StandardCodec.decode(&keys, &domain, &ty, None, &SqlValue::Text(corrupted)).unwrap_err().code, NyCode::TokenNotValid);
+        }
+    }
     #[test]
     fn retired_domains_guard_text_and_fpe_decodes() {
         let keys = ScopeKeys::new([3; 32]);

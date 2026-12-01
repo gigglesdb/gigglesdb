@@ -210,6 +210,27 @@ type JsonRewrite<'a> = dyn FnMut(
     &mut Vec<String>,
 ) -> Result<crate::json::filter::JsonOutput, Refusal> + 'a;
 
+/// Describe temporal tokens as strings while retaining upstream types for decoding rows.
+pub(super) fn rewrite_metadata(metadata: &mut ResultSetMetadata, plan: &[OutputRewrite]) -> Result<(), Refusal> {
+    use googleapis_tonic_google_spanner_v1::google::spanner::v1::{Type, TypeCode};
+    let Some(row_type) = metadata.row_type.as_mut() else {
+        return if plan.is_empty() { Ok(()) } else { Err(bad()) };
+    };
+    let fields = &mut row_type.fields;
+    if fields.len() != plan.len() { return Err(bad()); }
+    for (field, action) in fields.iter_mut().zip(plan) {
+        if let OutputRewrite::Tokenize { ty, .. } = action
+            && ty.is_temporal()
+        {
+            if field.r#type.as_ref().map(super::values::column_type).as_ref() != Some(ty) {
+                return Err(bad());
+            }
+            field.r#type = Some(Type { code: TypeCode::String as i32, ..Default::default() });
+        }
+    }
+    Ok(())
+}
+
 /// Apply a complete row's rewrite plan and return released token text.
 pub fn rewrite_row(
     row: &mut [Value],
@@ -305,7 +326,7 @@ pub fn rewrite_row(
                 }
                 let clear = from_proto(ty, value)?;
                 let token = tokenize(domain, ty, &clear)?;
-                *value = to_proto(ty, &token)?;
+                *value = to_proto(&ty.token_type(), &token)?;
                 match &value.kind {
                     Some(Kind::StringValue(s)) => released.push(s.clone()),
                     Some(Kind::BoolValue(b)) => released.push(b.to_string()),

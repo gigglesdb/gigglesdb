@@ -1065,7 +1065,8 @@ impl NunyaSpanner {
         }
         // Spanner has one STRING wire representation for all textual column types.
         let wire_ty = if ty.is_textual() { &ColumnType::Text } else { ty };
-        let value = values::from_proto(wire_ty, value).map_err(status)?;
+        let token_ty = wire_ty.token_type();
+        let value = values::from_proto(if decode { &token_ty } else { wire_ty }, value).map_err(status)?;
         let keys = &who.keys;
         let range = policy.domains.get(domain).and_then(|d| d.range.as_ref());
         let result = if decode {
@@ -1074,7 +1075,7 @@ impl NunyaSpanner {
             self.ctx.codec.encode(keys, domain, ty, range, &value)
         }
         .map_err(status)?;
-        values::to_proto(wire_ty, &result).map_err(status)
+        values::to_proto(if decode { wire_ty } else { &token_ty }, &result).map_err(status)
     }
     fn sql(
         &self,
@@ -1135,6 +1136,29 @@ impl NunyaSpanner {
 
         Ok((plan, names, stmt.kind))
     }
+    fn temporal_param_types(plan: &RewritePlan, names: &[String], param_types: &mut std::collections::HashMap<String, Type>) -> Result<(), Status> {
+        // Client temporal tokens are STRINGs. Forward recovered values with
+        // the original DATE/TIMESTAMP parameter type, including array elements.
+        for input in &plan.inputs {
+            if let InputRewrite::DecryptParam { index, ty, .. } = input {
+                let element = match ty { ColumnType::Array(element) => element.as_ref(), _ => ty };
+                if element.is_temporal() {
+                    let name = names.get(*index as usize - 1).ok_or_else(invalid)?;
+                    let expected = if matches!(ty, ColumnType::Array(_)) {
+                        ColumnType::Array(Box::new(ColumnType::Text))
+                    } else { ColumnType::Text };
+                    if param_types.get(name).is_some_and(|t| values::column_type(t) != expected) {
+                        return Err(invalid());
+                    }
+                    let scalar = Type { code: tokenize_type_code(element).map_err(nunya_status)? as i32, ..Default::default() };
+                    param_types.insert(name.clone(), if matches!(ty, ColumnType::Array(_)) {
+                        Type { code: TypeCode::Array as i32, array_element_type: Some(Box::new(scalar)), ..Default::default() }
+                    } else { scalar });
+                }
+            }
+        }
+        Ok(())
+    }
     fn prepare_sql(
         &self,
         req: &mut ExecuteSqlRequest,
@@ -1143,6 +1167,7 @@ impl NunyaSpanner {
         snapshot: &Snapshot,
     ) -> Result<(RewritePlan, Vec<String>, bool), Status> {
         let (plan, names, kind) = self.sql(who, &req.sql, &mut req.params, policy, snapshot)?;
+        Self::temporal_param_types(&plan, &names, &mut req.param_types)?;
         req.sql = splice_sql(&req.sql, &plan.inputs)?;
         let write = match kind {
             StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
@@ -1231,6 +1256,9 @@ impl NunyaSpanner {
                 &types,
                 &mut row.values,
             )?);
+        }
+        if let Some(metadata) = &mut result.metadata {
+            stream::rewrite_metadata(metadata, &plan.outputs).map_err(status)?;
         }
         if let Some(stats) = &mut result.stats {
             stats.query_plan = None;
@@ -1346,7 +1374,7 @@ impl NunyaSpanner {
         let value = self.ctx.codec.encode(
             &who.keys, domain, &ty, setting.range.as_ref(), &value,
         ).map_err(|e| e.code)?;
-        let value = values::to_proto(wire_ty, &value).map_err(|e| e.code)?;
+        let value = values::to_proto(&wire_ty.token_type(), &value).map_err(|e| e.code)?;
         self.ctx.serving_state().record_tokenization(who.session, domain, &limits)
             .map_err(tokenize_refusal)?;
         Ok(ResultSet {
@@ -1355,7 +1383,7 @@ impl NunyaSpanner {
                     fields: vec![struct_type::Field {
                         name: "nunya_tokenize".into(),
                         r#type: Some(Type {
-                            code: code as i32,
+                            code: if ty.is_temporal() { TypeCode::String } else { code } as i32,
                             ..Default::default()
                         }),
                     }],
@@ -1509,8 +1537,9 @@ impl NunyaSpanner {
                     let mut stats = None;
                     for event in events {
                         match event {
-                            Event::Metadata(m) => {
+                            Event::Metadata(mut m) => {
                                 types = Some(Self::types(Some(&m), &plan).map_err(|e| after_forward(e, write))?);
+                                stream::rewrite_metadata(&mut m, &plan.outputs).map_err(|e| after_forward(status(e), write))?;
                                 metadata = Some(m);
                             }
                             Event::Row(mut row) => {
@@ -1945,9 +1974,10 @@ impl SpannerService for NunyaSpanner {
         let mut plans = Vec::with_capacity(labels.len());
         for (statement, label) in req.statements.iter_mut().zip(&labels) {
             let plan = audit.result(label, (|| {
-                let (plan, _, kind) = self.sql(
+                let (plan, names, kind) = self.sql(
                     &who, &statement.sql, &mut statement.params, &policy, &snapshot,
                 )?;
+                Self::temporal_param_types(&plan, &names, &mut statement.param_types)?;
                 statement.sql = splice_sql(&statement.sql, &plan.inputs)?;
                 match kind {
                     StatementKind::Insert | StatementKind::Update | StatementKind::Delete => Ok(plan),
@@ -4625,6 +4655,51 @@ mod tests {
         assert_no_tokenize_upstream(&f);
     }
     #[tokio::test]
+    async fn temporal_tokens_native_results_parameters_keys_and_mutations() {
+        for (ty, code, input) in [
+            (ColumnType::Date, TypeCode::Date, "2024-01-02"),
+            (ColumnType::Timestamptz, TypeCode::Timestamp, "2024-01-02T03:04:05.775183Z"),
+        ] {
+            let f = Fixture::new().await;
+            tokenize_column_type(&f, ty.clone());
+            let who = f.svc.authenticate(&f.request((), "alice")).unwrap();
+            let policy = f.svc.ctx.policy.read().unwrap().clone();
+            let snapshot = f.svc.ctx.snapshot.read().unwrap().clone();
+            let token = f.svc.convert(&who, &policy, &domain(), &ty, &text(input), false).unwrap();
+            assert!(matches!(&token.kind, Some(prost_types::value::Kind::StringValue(s)) if s.starts_with("tok_email_")));
+            assert_eq!(f.svc.convert(&who, &policy, &domain(), &ty, &token, true).unwrap(), text(input));
+            assert!(f.svc.convert(&who, &policy, &domain(), &ty, &text(input), true).is_err());
+            for streaming in [false, true] {
+                let metadata = ResultSetMetadata { row_type: Some(StructType { fields: vec![struct_type::Field { name: "email".into(), r#type: Some(Type { code: code as i32, ..Default::default() }) }] }), ..Default::default() };
+                if streaming {
+                    *f.fake.parts.lock().unwrap() = Some(vec![PartialResultSet { metadata: Some(metadata), values: vec![text(input)], ..Default::default() }]);
+                } else {
+                    *f.fake.json_result.lock().unwrap() = Some(ResultSet { metadata: Some(metadata), rows: vec![ListValue { values: vec![text(input)] }], ..Default::default() });
+                }
+                let request = f.query("SELECT email FROM customers").await;
+                let result = tokenize_rpc(&f, request, streaming).await.unwrap();
+                assert_eq!(result.rows[0].values, vec![token.clone()]);
+                assert_eq!(result.metadata.unwrap().row_type.unwrap().fields[0].r#type.as_ref().unwrap().code, TypeCode::String as i32);
+            }
+            for sql in ["SELECT email FROM customers WHERE email = @v", "INSERT INTO customers(email) VALUES (@v)"] {
+                let mut req = f.query(sql).await;
+                req.params = Some(prost_types::Struct { fields: [("v".into(), token.clone())].into() });
+                req.param_types.insert("v".into(), Type { code: TypeCode::String as i32, ..Default::default() });
+                f.svc.prepare_sql(&mut req, &who, &policy, &snapshot).unwrap();
+                assert_eq!(req.param_types["v"].code, code as i32);
+                assert_eq!(req.params.unwrap().fields["v"], text(input));
+            }
+            let mut read = ReadRequest { table: "customers".into(), columns: vec!["email".into()], key_set: Some(KeySet { keys: vec![ListValue { values: vec![token.clone()] }], ..Default::default() }), ..Default::default() };
+            f.svc.prepare_read(&mut read, &who, &policy, &snapshot).unwrap();
+            assert_eq!(read.key_set.unwrap().keys[0].values[0], text(input));
+            let mut mutation = Mutation { operation: Some(mutation::Operation::Insert(mutation::Write { table: "customers".into(), columns: vec!["email".into()], values: vec![ListValue { values: vec![token] }] })) };
+            f.svc.prepare_mutation(&who, &policy, &snapshot, &mut mutation).unwrap();
+            let Some(mutation::Operation::Insert(write)) = mutation.operation else { panic!("insert") };
+            assert_eq!(write.values[0].values[0], text(input));
+        }
+    }
+
+    #[tokio::test]
     async fn tokenize_rpcs_use_snapshot_type() {
         for (ty, code, input) in [
             (ColumnType::Int8, TypeCode::Int64, "42"),
@@ -4639,7 +4714,7 @@ mod tests {
             let wire_ty = if ty.is_textual() { &ColumnType::Text } else { &ty };
             let plain = values::from_proto(wire_ty, &text(input)).unwrap();
             let encoded = f.svc.ctx.codec.encode(&who.keys, &domain(), &ty, None, &plain).unwrap();
-            let expected = values::to_proto(wire_ty, &encoded).unwrap();
+            let expected = values::to_proto(&wire_ty.token_type(), &encoded).unwrap();
             for streaming in [false, true] {
                 // Literal, explicitly typed param, and omitted param type all use the column type.
                 for mode in 0..3 {
@@ -4665,7 +4740,7 @@ mod tests {
                     let fields = result.metadata.unwrap().row_type.unwrap().fields;
                     assert_eq!(fields.len(), 1);
                     assert_eq!(fields[0].name, "nunya_tokenize");
-                    assert_eq!(fields[0].r#type.as_ref().unwrap().code, code as i32);
+                    assert_eq!(fields[0].r#type.as_ref().unwrap().code, if ty.is_temporal() { TypeCode::String } else { code } as i32);
                 }
             }
             assert_eq!(tokenize_count(&f), 6);

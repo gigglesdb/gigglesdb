@@ -609,7 +609,7 @@ impl Session {
                     name: "nunya_tokenize".into(),
                     table_oid: 0,
                     column_attr: 0,
-                    type_oid: ty.pg_oid().ok_or_else(protocol)?,
+                    type_oid: ty.token_type().pg_oid().ok_or_else(protocol)?,
                     type_size: -1,
                     type_modifier: -1,
                     format: 0,
@@ -1218,7 +1218,7 @@ fn rewrite_row(
                 Some(if format == 0 {
                     values::encode_text(&token)?
                 } else {
-                    values::encode_binary(ty, &token)?
+                    values::encode_binary(&ty.token_type(), &token)?
                 })
             }
         });
@@ -1261,18 +1261,19 @@ fn rewrite_bind(
                     .filter(|i| *i < len)
                     .ok_or_else(protocol)?;
                 let oid = declared.get(i).copied().unwrap_or(0);
+                let token_ty = ty.token_type();
                 if oid != 0
-                    && Some(oid) != ty.pg_oid()
-                    && !(ty.is_textual() && matches!(oid, 25 | 1042 | 1043))
+                    && Some(oid) != token_ty.pg_oid()
+                    && !(token_ty.is_textual() && matches!(oid, 25 | 1042 | 1043))
                 {
                     return Err(failure(NyCode::NotAnalysable));
                 }
                 let format = format_at(formats, i, len)?;
                 if let Some(bytes) = &params[i] {
                     let token = if format == 0 {
-                        values::decode_text(ty, bytes)?
+                        values::decode_text(&token_ty, bytes)?
                     } else {
-                        values::decode_binary(ty, bytes)?
+                        values::decode_binary(&token_ty, bytes)?
                     };
                     let range = policy
                         .domains
@@ -3443,6 +3444,113 @@ pub(crate) mod tests {
         }
     }
 
+    fn temporal_cases() -> [(ColumnType, SqlValue); 3] {
+        [
+            (ColumnType::Date, SqlValue::Date(8766)),
+            (ColumnType::Timestamp, SqlValue::Timestamp(757_382_400_775_183)),
+            (ColumnType::Timestamptz, SqlValue::Timestamptz(757_382_400_775_183)),
+        ]
+    }
+    #[test]
+    fn temporal_text_tokens_rewrite_rows_binds_and_descriptions() {
+        let f = Fixture::new();
+        let s = f.session();
+        let policy = f.ctx.policy.read().unwrap();
+        let domain = DomainName("secret".into());
+        for (ty, plain) in temporal_cases() {
+            let plan = RewritePlan {
+                outputs: vec![OutputRewrite::Tokenize { domain: domain.clone(), ty: ty.clone() }],
+                inputs: vec![InputRewrite::DecryptParam { index: 1, domain: domain.clone(), ty: ty.clone() }],
+                tokenize: None,
+            };
+            let mut expected_token = None;
+            for format in [0, 1] {
+                let encode = |value: &SqlValue| if format == 0 {
+                    values::encode_text(value).unwrap()
+                } else { values::encode_binary(&ty, value).unwrap() };
+                let upstream = encode(&plain);
+                let (row, _) = rewrite_row(vec![Some(upstream.clone())], &plan, &[format], &policy, &s.keys, &f.ctx.codec).unwrap();
+                let token = String::from_utf8(row[0].clone().unwrap()).unwrap();
+                assert!(token.starts_with("tok_secret_"));
+                if let Some(expected) = &expected_token { assert_eq!(&token, expected); }
+                expected_token = Some(token.clone());
+                if ty == ColumnType::Timestamptz && format == 0 { println!("temporal-driver-token={token}"); }
+                let mut fields = vec![FieldDescription { type_oid: ty.pg_oid().unwrap(), type_size: 8, format, ..field() }];
+                super::extended::rewrite_fields(&mut fields, &plan).unwrap();
+                assert_eq!((fields[0].type_oid, fields[0].type_size, fields[0].type_modifier, fields[0].format), (25, -1, -1, format));
+                for oid in [0, 25, 1042, 1043] {
+                    let mut params = row.clone();
+                    rewrite_bind(&mut params, &[format], &[oid], &plan, &policy, &s.keys, &f.ctx.codec).unwrap();
+                    assert_eq!(params, vec![Some(upstream.clone())]);
+                }
+                for bytes in [values::encode_text(&plain).unwrap(), upstream.clone(), b"2024-01-01T00:00:00.775Z".to_vec()] {
+                    let mut params = vec![Some(bytes)];
+                    assert!(rewrite_bind(&mut params, &[format], &[25], &plan, &policy, &s.keys, &f.ctx.codec).is_err());
+                }
+                let mut params = row;
+                assert!(rewrite_bind(&mut params, &[format], &[ty.pg_oid().unwrap()], &plan, &policy, &s.keys, &f.ctx.codec).is_err());
+            }
+        }
+    }
+    #[test]
+    fn temporal_extended_lookups_and_writes_keep_upstream_type_and_microseconds() {
+        for (ty, plain) in temporal_cases() {
+            for sql in ["SELECT value FROM items WHERE value = $1", "INSERT INTO items(value) VALUES ($1) RETURNING value", "UPDATE items SET value = $1 RETURNING value"] {
+                for format in [0, 1] {
+                    for declared in [0, 25] {
+                        let f = Fixture::new();
+                        let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+                        snapshot.relations[0].columns[0].ty = ty.clone();
+                        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+                        let mut s = f.session();
+                        let token = f.ctx.codec.encode(&s.keys, &DomainName("secret".into()), &ty, None, &plain).unwrap();
+                        let token_bytes = values::encode_text(&token).unwrap();
+                        let parse = s.frontend(Frontend::Parse { name: "s".into(), query: sql.into(), param_types: vec![declared] });
+                        assert!(matches!(parse.upstream.as_slice(), [Frontend::Parse { param_types, .. }] if param_types == &vec![ty.pg_oid().unwrap()]), "{sql}");
+                        s.backend(Backend::ParseComplete);
+                        s.frontend(Frontend::Describe { kind: b'S', name: "s".into() });
+                        let parameters = s.backend(Backend::ParameterDescription(vec![ty.pg_oid().unwrap()]));
+                        assert!(matches!(parameters.client.as_slice(), [Backend::ParameterDescription(oids)] if oids == &vec![25]));
+                        let description = s.backend(Backend::RowDescription(vec![FieldDescription { type_oid: ty.pg_oid().unwrap(), ..field() }]));
+                        assert!(matches!(description.client.as_slice(), [Backend::RowDescription(fields)] if fields[0].type_oid == 25));
+                        let bind = s.frontend(Frontend::Bind { portal: "p".into(), statement: "s".into(), param_formats: vec![format], params: vec![Some(token_bytes.clone())], result_formats: vec![format] });
+                        let expected = if format == 0 { values::encode_text(&plain).unwrap() } else { values::encode_binary(&ty, &plain).unwrap() };
+                        assert!(matches!(bind.upstream.as_slice(), [Frontend::Bind { params, .. }] if params[0] == Some(expected)), "{sql} {format} {declared}");
+                        s.backend(Backend::BindComplete);
+                        s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+                        let bytes = if format == 0 { values::encode_text(&plain).unwrap() } else { values::encode_binary(&ty, &plain).unwrap() };
+                        let row = s.backend(Backend::DataRow(vec![Some(bytes)]));
+                        assert!(matches!(row.client.as_slice(), [Backend::DataRow(cells)] if cells[0] == Some(token_bytes)));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn temporal_local_tokenize_returns_text_in_simple_and_extended_protocols() {
+        for (ty, plain) in temporal_cases() {
+            for format in [0, 1] {
+                let f = Fixture::new();
+                let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+                snapshot.relations[0].columns[0].ty = ty.clone();
+                *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+                let mut s = f.session();
+                let expected = f.ctx.codec.encode(&s.keys, &DomainName("secret".into()), &ty, None, &plain).unwrap();
+                let expected = values::encode_text(&expected).unwrap();
+                let input = String::from_utf8(values::encode_text(&plain).unwrap()).unwrap();
+                let out = s.frontend(Frontend::Query(format!("SELECT nunya_tokenize('secret', '{input}')")));
+                assert!(matches!(&out.client[0], Backend::RowDescription(fields) if fields[0].type_oid == 25));
+                assert!(matches!(&out.client[1], Backend::DataRow(cells) if cells[0] == Some(expected.clone())));
+                s.frontend(Frontend::Parse { name: "t".into(), query: "SELECT nunya_tokenize('secret', $1)".into(), param_types: vec![ty.pg_oid().unwrap()] });
+                s.frontend(Frontend::Bind { portal: "t".into(), statement: "t".into(), param_formats: vec![format], params: vec![Some(if format == 0 { input.as_bytes().to_vec() } else { values::encode_binary(&ty, &plain).unwrap() })], result_formats: vec![format] });
+                let out = s.frontend(Frontend::Describe { kind: b'P', name: "t".into() });
+                assert!(out.client.iter().any(|m| matches!(m, Backend::RowDescription(fields) if fields[0].type_oid == 25 && fields[0].format == format)));
+                let out = s.frontend(Frontend::Execute { portal: "t".into(), max_rows: 0 });
+                assert!(out.client.iter().any(|m| matches!(m, Backend::DataRow(cells) if cells[0] == Some(expected.clone()))));
+            }
+        }
+    }
+
     #[test]
     fn blind_cast_valid_token_parameters_detokenize_text_and_binary() {
         for (ty, name, plain) in [
@@ -3469,7 +3577,7 @@ pub(crate) mod tests {
             snapshot.relations[0].columns[0].ty = ty.clone();
             *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
             for format in [0, 1] {
-                for declared in [0, ty.pg_oid().unwrap()] {
+                for declared in [0, ty.token_type().pg_oid().unwrap()] {
                     let mut session = f.session();
                     let token = f
                         .ctx
@@ -3486,7 +3594,7 @@ pub(crate) mod tests {
                         if format == 0 {
                             values::encode_text(v).unwrap()
                         } else {
-                            values::encode_binary(&ty, v).unwrap()
+                            values::encode_binary(&if matches!(v, SqlValue::Text(_)) { ty.token_type() } else { ty.clone() }, v).unwrap()
                         }
                     };
                     let out = session.frontend(Frontend::Parse {

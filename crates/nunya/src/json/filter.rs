@@ -154,7 +154,7 @@ impl Filter<'_> {
                     &plain,
                 )?;
                 let rendered = match (ty, &token) {
-                    (JsonTokenType::Text, SqlValue::Text(text)) => JsonValue::String(text.clone()),
+                    (JsonTokenType::Text | JsonTokenType::Date | JsonTokenType::Timestamp | JsonTokenType::Timestamptz, SqlValue::Text(text)) => JsonValue::String(text.clone()),
                     (JsonTokenType::Int4, SqlValue::Int4(n)) => JsonValue::Number(n.to_string()),
                     (JsonTokenType::Int8, SqlValue::Int8(n)) => JsonValue::Number(n.to_string()),
                     (JsonTokenType::Uuid, SqlValue::Uuid(_))

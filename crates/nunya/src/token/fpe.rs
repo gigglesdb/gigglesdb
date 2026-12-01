@@ -283,14 +283,7 @@ mod tests {
             assert_eq!(decode_text(&ty, max_text.as_bytes()).unwrap(), max_value);
             for value in [min_value, max_value] {
                 let token = roundtrip(ty.clone(), None, value);
-                let (min, max, output) = match token {
-                    SqlValue::Date(v) => (DATE_MIN, DATE_MAX, i64::from(v)),
-                    SqlValue::Timestamp(v) | SqlValue::Timestamptz(v) => {
-                        (TIMESTAMP_MIN, TIMESTAMP_MAX, v)
-                    }
-                    _ => panic!("unexpected token type"),
-                };
-                assert!((min..=max).contains(&output));
+                assert!(matches!(token, SqlValue::Text(_)));
             }
         }
     }
