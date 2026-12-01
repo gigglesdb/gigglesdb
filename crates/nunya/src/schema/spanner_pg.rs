@@ -27,6 +27,10 @@ const CONSTRAINTS: &str = "SELECT tc.table_schema,tc.table_name,tc.constraint_sc
 const KEY_COLUMNS: &str = "SELECT constraint_schema,constraint_name,table_schema,table_name,column_name,CAST(ordinal_position AS text) FROM information_schema.key_column_usage WHERE table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
 const USAGE: &str = "SELECT constraint_schema,constraint_name,table_schema,table_name,column_name FROM information_schema.constraint_column_usage WHERE table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
 
+// PGAdapter returns one string column (Statement), one semicolon-terminated
+// database DDL statement per row. This uses the configured upstream identity.
+const DDL: &str = "SHOW DATABASE DDL";
+
 fn unavailable() -> Refusal {
     Refusal::new(NyCode::SchemaStale, "catalog snapshot unavailable")
 }
@@ -215,15 +219,39 @@ where
         }
     }
     // Constraint coverage is required: a write guard without it would miss guess oracles.
-    let constraint_rows = super::constraints::SpannerConstraintRows {
+    let mut constraint_rows = super::constraints::SpannerConstraintRows {
         unique_index_columns: query(UNIQUE_INDEXES, false).await?,
         constraints: query(CONSTRAINTS, false).await?,
         key_columns: query(KEY_COLUMNS, false).await?,
         usage: query(USAGE, false).await?,
-        // The PostgreSQL-wire route cannot read the database DDL.
         ddl: None,
     };
-    let constraints = super::constraints::spanner_coverage(&relations, &constraint_rows)?;
+    let mut constraints = super::constraints::spanner_coverage(&relations, &constraint_rows)?;
+    if constraints.iter().any(|c| {
+        c.kind == super::ConstraintKind::FkReferencing
+            && !c.inexact
+            && !c.paired
+            && c.columns.len() >= 2
+    }) {
+        // Optional pairing evidence only: denial, unsupported commands and bad
+        // result shapes retain the conservative catalog/type coverage above.
+        // Required catalog reads still propagate failures. DDL never discovers
+        // relations or changes the policy/discovery surface.
+        let ddl = query(DDL, false).await;
+        if let Ok(rows) = ddl {
+            let statements: Option<Vec<String>> = rows
+                .into_iter()
+                .map(|row| match row.as_slice() {
+                    [Some(statement)] if !statement.trim().is_empty() => Some(statement.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(statements) = statements {
+                constraint_rows.ddl = Some((super::spanner_ddl::DdlDialect::Postgres, statements));
+                constraints = super::constraints::spanner_coverage(&relations, &constraint_rows)?;
+            }
+        }
+    }
     let mut dependents = Vec::new();
     for relation in &relations {
         if relation.kind == RelationKind::View && relation.view_definition.is_none() {
@@ -372,6 +400,185 @@ pub(crate) mod tests {
         let mut row = text(fields);
         row.extend([generated.map(str::to_owned), default.map(str::to_owned)]);
         row
+    }
+
+    const COMPOSITE_DDL: &str = "ALTER TABLE \"Sales\".\"Child\" ADD CONSTRAINT \"FK\"\"pair\" FOREIGN KEY (shop_ref, owner_ref) REFERENCES \"Sales\".\"Parent\" (owner_id, shop_id);";
+
+    // Modes: absent FK, single component, unique type pairing, inexact child,
+    // ambiguous same-type composite, incompatible parent types.
+    fn composite_catalog(sql: &str, mode: u8) -> Vec<CatalogRow> {
+        match sql {
+            SCHEMAS => vec![text(["Sales"])],
+            TABLES => ["Child", "Parent"]
+                .map(|t| text(["Sales", t, "BASE TABLE"]))
+                .into(),
+            COLUMNS => [
+                ("Child", "owner_ref"),
+                ("Child", "shop_ref"),
+                ("Parent", "owner_id"),
+                ("Parent", "shop_id"),
+            ]
+            .into_iter()
+            .map(|(t, c)| {
+                let ty = if (mode == 2 && matches!(c, "owner_ref" | "shop_id"))
+                    || (mode == 5 && t == "Parent")
+                {
+                    "bigint"
+                } else {
+                    "character varying"
+                };
+                column(["Sales", t, c, ty, "NO", "NEVER"], None, None)
+            })
+            .collect(),
+            CONSTRAINTS if mode > 0 => vec![cells([
+                Some("Sales"),
+                Some("Child"),
+                Some("Sales"),
+                Some("FK\"pair"),
+                Some("FOREIGN KEY"),
+                None,
+            ])],
+            KEY_COLUMNS if mode > 0 && mode != 3 => ["owner_ref", "shop_ref"]
+                .into_iter()
+                .take(if mode == 1 { 1 } else { 2 })
+                .enumerate()
+                .map(|(i, c)| {
+                    text([
+                        "Sales",
+                        "FK\"pair",
+                        "Sales",
+                        "Child",
+                        c,
+                        if i == 0 { "1" } else { "2" },
+                    ])
+                })
+                .collect(),
+            USAGE if mode > 0 => ["owner_id", "shop_id"]
+                .into_iter()
+                .take(if mode == 1 { 1 } else { 2 })
+                .map(|c| text(["Sales", "FK\"pair", "Sales", "Parent", c]))
+                .collect(),
+            _ => vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn ddl_pairs_exact_quoted_same_type_components_only() {
+        for ddl in [
+            COMPOSITE_DDL.to_owned(),
+            "CREATE TABLE \"Sales\".\"Child\" (owner_ref varchar, shop_ref varchar, CONSTRAINT \"FK\"\"pair\" FOREIGN KEY (shop_ref, owner_ref) REFERENCES \"Sales\".\"Parent\" (owner_id, shop_id));".to_owned(),
+        ] {
+            let snapshot = load_snapshot(|sql, filtered| {
+                let rows = if sql == DDL {
+                    assert!(!filtered);
+                    vec![text([ddl.as_str()])]
+                } else { composite_catalog(sql, 4) };
+                async move { Ok(rows) }
+            }, &[], 0).await.unwrap();
+            let child = snapshot.constraints.iter().find(|c| c.kind == ConstraintKind::FkReferencing).unwrap();
+            assert!(child.paired);
+            assert_eq!(child.columns, ["owner_ref", "shop_ref"]);
+            assert_eq!(child.other.iter().map(|c| (c.schema.as_str(), c.table.as_str(), c.column.as_str())).collect::<Vec<_>>(), [("Sales", "Parent", "shop_id"), ("Sales", "Parent", "owner_id")]);
+            let parent = snapshot.constraints.iter().find(|c| c.kind == ConstraintKind::FkReferenced).unwrap();
+            assert!(parent.paired);
+            assert_eq!(parent.columns, ["shop_id", "owner_id"]);
+            assert_eq!(snapshot.relations.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_or_unavailable_ddl_keeps_conservative_coverage() {
+        let mut cases = vec![
+            Err(unavailable()),
+            Ok(vec![]),
+            Ok(vec![cells([None])]),
+            Ok(vec![text([COMPOSITE_DDL, "extra"])]),
+            Ok(vec![text([""])]),
+            Ok(vec![text(["ALTER TABLE \"unterminated"])]),
+            Ok(vec![text([COMPOSITE_DDL]), text([COMPOSITE_DDL])]),
+            Ok(vec![
+                text([COMPOSITE_DDL]),
+                text([COMPOSITE_DDL.replace("\"Child\"", "\"Other\"").as_str()]),
+            ]),
+        ];
+        for (from, to) in [
+            ("\"Sales\"", "sales"),
+            ("\"Child\"", "\"child\""),
+            ("\"Parent\"", "\"Other\""),
+            ("\"FK\"\"pair\"", "\"fk\"\"pair\""),
+            ("shop_ref, owner_ref", "shop_ref, missing"),
+            ("shop_ref, owner_ref", "shop_ref, \"Owner_ref\""),
+            ("owner_id, shop_id", "owner_id, missing"),
+            ("owner_id, shop_id", "\"Owner_id\", shop_id"),
+            ("shop_ref, owner_ref", "shop_ref, shop_ref"),
+            ("owner_id, shop_id", "owner_id, owner_id"),
+        ] {
+            cases.push(Ok(vec![text([COMPOSITE_DDL.replace(from, to).as_str()])]));
+        }
+        for ddl in cases {
+            let snapshot = load_snapshot(
+                |sql, _| {
+                    let rows = if sql == DDL {
+                        ddl.clone()
+                    } else {
+                        Ok(composite_catalog(sql, 4))
+                    };
+                    async move { rows }
+                },
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(snapshot.relations.len(), 2);
+            for key in snapshot.constraints.iter().filter(|c| {
+                matches!(
+                    c.kind,
+                    ConstraintKind::FkReferencing | ConstraintKind::FkReferenced
+                )
+            }) {
+                assert!(!key.paired, "{ddl:?}");
+                assert_eq!(key.columns.len(), 2);
+                assert_eq!(key.other.len(), 2);
+            }
+        }
+        let snapshot = load_snapshot(
+            |sql, _| async move {
+                Ok(if sql == DDL {
+                    vec![text([COMPOSITE_DDL])]
+                } else {
+                    composite_catalog(sql, 5)
+                })
+            },
+            &[],
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(snapshot.constraints.iter().all(|c| !c.paired));
+    }
+
+    #[tokio::test]
+    async fn ddl_is_read_only_for_unresolved_exact_composites() {
+        for (mode, expected) in [(0, 0), (1, 0), (2, 0), (3, 0), (4, 1)] {
+            let calls = std::cell::Cell::new(0);
+            load_snapshot(
+                |sql, _| {
+                    let rows = if sql == DDL {
+                        calls.set(calls.get() + 1);
+                        Err(unavailable())
+                    } else {
+                        Ok(composite_catalog(sql, mode))
+                    };
+                    async move { rows }
+                },
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.get(), expected, "mode {mode}");
+        }
     }
 
     #[tokio::test]

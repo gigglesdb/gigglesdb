@@ -1,4 +1,5 @@
 //! Harness fixtures shared by offline and opt-in network tests.
+pub mod pg_catalog;
 use nunya::{
     policy::{DomainName, DomainSettings, Policy, ReadLogSink, TokenizeSetting, Treatment},
     schema::{Column, ColumnRef, Relation, RelationKind, Snapshot},

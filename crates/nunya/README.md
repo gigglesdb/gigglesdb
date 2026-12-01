@@ -234,6 +234,15 @@ database = "projects/my-project/instances/my-instance/databases/my-database"
 # snapshot_refresh_ms = 30000
 ```
 
+For unresolved exact composite foreign keys, the PGAdapter route optionally reads
+`SHOW DATABASE DDL` over the same configured upstream connection to prove column
+pairings. PGAdapter's upstream identity needs `spanner.databases.getDdl`; no new
+Nunya SDK, credential or IAM configuration is used. Unsupported, denied or
+unreadable DDL leaves conservative catalog/type coverage in place; required
+catalog failures still reject the snapshot. This internal read does not expose
+DDL through schema discovery. See the [PGAdapter operator guide](site/docs/spanner.html#pgadapter)
+for the verification command and access requirements.
+
 The native route can run alone (omit `[upstream]` and top-level `listen`) or beside
 the PostgreSQL route. At least one route is required. Both share the root key,
 durable session store, principals and inbound TLS certificate/key files; each
