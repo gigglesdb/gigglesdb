@@ -3027,6 +3027,7 @@ mod tests {
             let policy = Policy {
                 retired_domains: Default::default(),
                 json_filters: Default::default(),
+                allow_masked_key_writes: Default::default(),
                 columns: BTreeMap::from([(col, Treatment::Blind { domain: domain() })]),
                 domains: BTreeMap::from([(
                     domain(),
@@ -4013,6 +4014,7 @@ mod tests {
         let filter = JsonColumnFilter { mode: JsonMode::Show, rules: vec![JsonPathRule { column: column.clone(), path: vec![PathSegment::Key("protected".into())], treatment: JsonPathTreatment::Masked }] };
         let policy = Policy {
             retired_domains: Default::default(),
+            allow_masked_key_writes: Default::default(),
             json_filters: BTreeMap::from([(column.clone(), filter.clone())]),
             columns: BTreeMap::from([(column, Treatment::Masked { placeholder: None })]),
             domains: BTreeMap::new(), snapshot_max_age_ms: 1000, readlog: ReadLogSink::Stdout,

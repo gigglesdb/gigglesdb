@@ -8,6 +8,7 @@ fn fixture() -> (Snapshot, Policy) {
     let mut policy = Policy {
         retired_domains: Default::default(),
         json_filters: Default::default(),
+        allow_masked_key_writes: Default::default(),
         columns: BTreeMap::new(),
         domains: BTreeMap::new(),
         snapshot_max_age_ms: 0,

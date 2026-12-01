@@ -60,6 +60,7 @@ pub fn harness_fixture() -> (Snapshot, Policy) {
     let policy = Policy {
         retired_domains: Default::default(),
         json_filters: Default::default(),
+        allow_masked_key_writes: Default::default(),
         columns: BTreeMap::from([
             (
                 column("customers", "email"),

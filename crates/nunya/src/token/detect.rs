@@ -23,6 +23,7 @@ mod tests {
         let policy = Policy {
             retired_domains: [DomainName("retired".into())].into(),
             json_filters: Default::default(),
+            allow_masked_key_writes: Default::default(),
             columns: Default::default(),
             domains: [(
                 DomainName("email".into()),

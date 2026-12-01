@@ -125,6 +125,7 @@ struct RawColumn {
     blind: Option<Value>,
     masked: Option<Value>,
     placeholder: Option<Value>,
+    allow_masked_key_writes: Option<Value>,
 }
 
 // Validate each table separately so one malformed section cannot hide other errors.
@@ -496,6 +497,7 @@ pub fn parse_policy_document(toml_text: &str) -> Result<PolicyDocument, Vec<Poli
     };
     let domains = parse_domains(raw.domains, &mut errors);
     let mut columns = BTreeMap::new();
+    let mut allow_masked_key_writes = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let values = match raw.column {
         None => vec![],
@@ -517,9 +519,9 @@ pub fn parse_policy_document(toml_text: &str) -> Result<PolicyDocument, Vec<Poli
         let Some(raw): Option<RawColumn> = table(
             value,
             if v2 {
-                &["table", "name", "blind", "masked", "placeholder", "show"]
+                &["table", "name", "blind", "masked", "placeholder", "show", "allow_masked_key_writes"]
             } else {
-                &["table", "name", "blind", "masked", "placeholder"]
+                &["table", "name", "blind", "masked", "placeholder", "allow_masked_key_writes"]
             },
             &initial_context,
             &mut errors,
@@ -570,6 +572,12 @@ pub fn parse_policy_document(toml_text: &str) -> Result<PolicyDocument, Vec<Poli
         let blind: Option<String> =
             field(raw.blind, &context, "blind must name a domain", &mut errors);
         let masked: Option<bool> = field(raw.masked, &context, "masked must be true", &mut errors);
+        let has_opt_in = raw.allow_masked_key_writes.is_some();
+        let opt_in: Option<bool> = field(raw.allow_masked_key_writes, &context,
+            "allow_masked_key_writes must be a boolean", &mut errors);
+        if has_opt_in && (masked != Some(true) || has_blind || has_show) {
+            error(&mut errors, &context, "allow_masked_key_writes requires masked treatment");
+        }
         let has_placeholder = raw.placeholder.is_some();
         let placeholder: Option<String> = field(
             raw.placeholder,
@@ -629,6 +637,9 @@ pub fn parse_policy_document(toml_text: &str) -> Result<PolicyDocument, Vec<Poli
             None
         };
         if let (Some(column), Some(treatment)) = (column, treatment) {
+            if opt_in == Some(true) {
+                allow_masked_key_writes.insert(column.clone());
+            }
             columns.insert(column, treatment);
         }
     }
@@ -641,6 +652,7 @@ pub fn parse_policy_document(toml_text: &str) -> Result<PolicyDocument, Vec<Poli
             policy: Policy {
                 retired_domains: Default::default(),
                 json_filters: Default::default(),
+                allow_masked_key_writes,
                 columns,
                 domains,
                 snapshot_max_age_ms: age.unwrap_or(60000),
@@ -989,6 +1001,32 @@ pub fn resolve(mut doc: PolicyDocument, service: &ServicePolicySettings) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn masked_key_write_opt_in_is_default_off_strict_and_legacy_compatible() {
+        for prefix in ["", "version=2\ndefault='tokenize'\n"] {
+            let rule = format!("{prefix}[[column]]\ntable='public.accounts'\nname='secret'\nmasked=true\n");
+            let original = super::parse_policy_document(&rule).unwrap();
+            assert!(original.policy.allow_masked_key_writes.is_empty());
+            let disabled = super::parse_policy_document(&format!("{rule}allow_masked_key_writes=false\n")).unwrap();
+            assert_eq!(original, disabled);
+            let enabled = super::parse_policy_document(&format!("{rule}allow_masked_key_writes=true\n")).unwrap();
+            let column = enabled.policy.columns.keys().next().unwrap();
+            assert!(enabled.policy.allows_masked_key_writes(column));
+            for invalid in ["'private-value'", "1", "[]"] {
+                let errors = super::parse_policy_document(&format!("{rule}allow_masked_key_writes={invalid}\n")).unwrap_err();
+                assert!(errors.iter().any(|e| e.message.contains("must be a boolean")));
+                assert!(!errors.iter().any(|e| e.message.contains("private-value")));
+            }
+            for treatment in ["show=true", "blind='email'"] {
+                assert!(super::parse_policy_document(&format!("{rule}allow_masked_key_writes=true\n").replace("masked=true", treatment)).is_err());
+            }
+        }
+        // Old serialized policies omit the new collection and remain default-off.
+        let policy = super::parse_policy_document("version=2\ndefault='show'\n").unwrap().policy;
+        let serialized = serde_json::to_string(&policy).unwrap();
+        assert!(!serialized.contains("allow_masked_key_writes"));
+        assert_eq!(serde_json::from_str::<super::Policy>(&serialized).unwrap(), policy);
+    }
     #[test]
     fn padding_config_serializes_defaults_and_rejects_invalid_fields() {
         use crate::policy::{TextPadding, DomainName, DomainSettings};

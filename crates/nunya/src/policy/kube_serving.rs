@@ -570,7 +570,7 @@ pub(crate) mod tests {
         let (fake, mut r) = fixture(); let fence = Arc::new(crate::policy::RevisionFence::default());
         let slot = fence.register(); slot.begin(&fence);
         // Entering a later epoch represents publication of a tightening.
-        let old = crate::policy::Policy { columns: BTreeMap::from([(crate::schema::ColumnRef { schema:"public".into(),table:"t".into(),column:"c".into() },crate::policy::Treatment::Show)]), domains:BTreeMap::new(), retired_domains:Default::default(), json_filters:BTreeMap::new(),snapshot_max_age_ms:60000,readlog:crate::policy::ReadLogSink::Stdout };
+        let old = crate::policy::Policy { columns: BTreeMap::from([(crate::schema::ColumnRef { schema:"public".into(),table:"t".into(),column:"c".into() },crate::policy::Treatment::Show)]), domains:BTreeMap::new(), retired_domains:Default::default(), json_filters:BTreeMap::new(),allow_masked_key_writes:Default::default(),snapshot_max_age_ms:60000,readlog:crate::policy::ReadLogSink::Stdout };
         let mut new = old.clone(); new.columns.clear(); assert!(fence.publish(&old,&new).is_some());
         r.loaded = Arc::new(Policies { fence }); r.config.serving_renew_interval_ms = 1;
         r.confirmed.lock().unwrap().insert("route".into(),0);

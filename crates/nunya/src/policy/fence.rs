@@ -39,6 +39,7 @@ pub fn column_tightens(
 pub fn tightens(old: &Policy, new: &Policy) -> bool {
     old.domains.iter().any(|(d, settings)| new.domains.get(d).is_some_and(|n| n != settings))
         || old.retired_domains != new.retired_domains
+        || old.allow_masked_key_writes.iter().any(|c| !new.allows_masked_key_writes(c))
         || old.columns.keys().chain(new.columns.keys())
             .chain(old.json_filters.keys()).chain(new.json_filters.keys()).any(|c| {
                 column_tightens(old.treatment(c), new.treatment(c), old.json_filter(c), new.json_filter(c))
@@ -168,6 +169,7 @@ mod tests {
             columns: BTreeMap::from([(column("a"), treatment)]),
             domains: BTreeMap::new(),
             retired_domains: Default::default(),
+            allow_masked_key_writes: Default::default(),
             json_filters: BTreeMap::new(),
             snapshot_max_age_ms: 60000,
             readlog: ReadLogSink::Stdout,

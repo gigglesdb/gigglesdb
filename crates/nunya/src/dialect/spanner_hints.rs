@@ -439,6 +439,7 @@ mod tests {
         }
         let mut policy = Policy {
             retired_domains: Default::default(),
+            allow_masked_key_writes: Default::default(),
             json_filters: BTreeMap::new(),
             columns: BTreeMap::new(),
             domains: BTreeMap::new(),

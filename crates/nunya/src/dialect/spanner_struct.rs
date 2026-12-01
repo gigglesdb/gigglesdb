@@ -344,6 +344,7 @@ mod tests {
         let mut p = Policy {
             retired_domains: Default::default(),
             json_filters: Default::default(),
+            allow_masked_key_writes: Default::default(),
             columns: Default::default(),
             domains: Default::default(),
             snapshot_max_age_ms: 100,
@@ -538,6 +539,7 @@ mod tests {
         let plain = Policy {
             retired_domains: Default::default(),
             json_filters: Default::default(),
+            allow_masked_key_writes: Default::default(),
             columns: Default::default(),
             ..p
         };

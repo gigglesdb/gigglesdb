@@ -742,6 +742,7 @@ pub(crate) mod tests {
         let mut policy = Policy {
             retired_domains: Default::default(),
             json_filters: Default::default(),
+            allow_masked_key_writes: Default::default(),
             columns: Default::default(),
             domains: Default::default(),
             snapshot_max_age_ms: 0,

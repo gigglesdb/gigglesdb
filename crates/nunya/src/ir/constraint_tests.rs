@@ -65,6 +65,7 @@ fn fixture_with(schema: &str, nulls_equal: bool) -> (Snapshot, Policy) {
     let mut policy = Policy {
         retired_domains: Default::default(),
         json_filters: Default::default(),
+        allow_masked_key_writes: Default::default(),
         columns: BTreeMap::new(),
         domains: BTreeMap::new(),
         snapshot_max_age_ms: 0,
@@ -1174,6 +1175,7 @@ mod spanner_ddl_pairing {
         let mut policy = Policy {
             retired_domains: Default::default(),
             json_filters: Default::default(),
+            allow_masked_key_writes: Default::default(),
             columns: BTreeMap::new(),
             domains: BTreeMap::new(),
             snapshot_max_age_ms: 0,
@@ -1244,5 +1246,181 @@ mod spanner_ddl_pairing {
             refused(run(&setup, DELETE), NyCode::TokenOutsideDomain, what);
             refused(insert_mutation(&setup), NyCode::TokenOutsideDomain, what);
         }
+    }
+}
+
+
+/// Operator-granted constraint disclosure is separate from labels and permissions.
+mod masked_key_opt_in {
+    use super::*;
+
+    fn col(schema: &str, table: &str, column: &str) -> ColumnRef {
+        ColumnRef { schema: schema.into(), table: table.into(), column: column.into() }
+    }
+    fn allow(policy: &mut Policy, schema: &str, table: &str, column: &str) {
+        policy.allow_masked_key_writes.insert(col(schema, table, column));
+    }
+    fn sql(snapshot: &Snapshot, policy: &Policy, query: &str) -> Result<RewritePlan, Refusal> {
+        if snapshot.relations[0].schema.is_empty() {
+            let (statement, _) = lower_gsql(query, snapshot, policy)?;
+            check(&statement, policy, snapshot)
+        } else {
+            let statements = PgLowering.lower(query, snapshot, policy, &[])?;
+            check(&statements[0], policy, snapshot)
+        }
+    }
+    #[test]
+    fn single_column_opt_in_allows_writes_but_preserves_mask_and_expression_checks() {
+        for (schema, spanner_pg) in [("public", false), ("public", true), ("", false)] {
+            let (mut snapshot, mut policy) = fixture(schema);
+            snapshot.spanner_pg = spanner_pg;
+            let query = "INSERT INTO api_keys (id, secret) VALUES (1, 'new-key')";
+            refused(sql(&snapshot, &policy, query), NyCode::MaskedExpression, query);
+            allow(&mut policy, schema, "api_keys", "secret");
+            assert!(sql(&snapshot, &policy, query).is_ok());
+            assert!(sql(&snapshot, &policy, "UPDATE api_keys SET secret = 'new-key' WHERE id = 1").is_ok());
+            let plan = sql(&snapshot, &policy, "SELECT secret FROM api_keys").unwrap();
+            assert!(matches!(plan.outputs[0], super::super::OutputRewrite::Mask { .. }));
+            for query in ["SELECT id FROM api_keys WHERE secret = 'new-key'",
+                "UPDATE api_keys SET secret = secret WHERE id = 1",
+                "INSERT INTO notes (body) SELECT secret FROM api_keys"] {
+                refused(sql(&snapshot, &policy, query), NyCode::MaskedExpression, query);
+            }
+            // A different masked key and blind restrictions remain independent.
+            refused(sql(&snapshot, &policy, "INSERT INTO vault (code) VALUES ('new-key')"), NyCode::MaskedExpression, "other column");
+            let blind_error = if schema.is_empty() { NyCode::TokenNotValid } else { NyCode::TokenOutsideDomain };
+            refused(sql(&snapshot, &policy, "INSERT INTO coupons (hint) VALUES ('value')"), blind_error, "blind check");
+        }
+    }
+    #[test]
+    fn native_mutations_use_the_same_opt_in() {
+        let (snapshot, mut policy) = fixture("");
+        allow(&mut policy, "", "api_keys", "secret");
+        for operation in [
+            mutation::Operation::Insert(write("api_keys", &["id", "secret"], vec![text("1"), text("new-key")])),
+            mutation::Operation::Update(write("api_keys", &["id", "secret"], vec![text("1"), text("new-key")])),
+            mutation::Operation::Replace(write("api_keys", &["id", "secret"], vec![text("1"), text("new-key")])),
+            mutation::Operation::InsertOrUpdate(write("api_keys", &["id", "secret"], vec![text("1"), text("new-key")])),
+        ] {
+            let lowered = lower_mutation(&Mutation { operation: Some(operation) }, &snapshot, &policy).unwrap();
+            assert!(check(&lowered.stmt, &policy, &snapshot).is_ok());
+        }
+    }
+    #[test]
+    fn composite_keys_require_every_masked_column_even_for_null_default_and_omitted() {
+        for schema in ["public", ""] {
+            for nulls_equal in [false, true] {
+                let (snapshot, mut policy) = fixture_with(schema, nulls_equal);
+                let constraints = vec![ConstraintCoverage {
+                    schema: schema.into(), table: "api_keys".into(), kind: ConstraintKind::Unique,
+                    name: "secret_owner_unique".into(), columns: vec!["secret".into(), "owner".into()],
+                    other: vec![], inexact: false, nulls_equal, paired: false,
+                }];
+                let snapshot = snapshot.with_constraints(constraints);
+                policy.columns.insert(col(schema, "api_keys", "owner"), Treatment::Masked { placeholder: None });
+                allow(&mut policy, schema, "api_keys", "secret");
+                for query in ["INSERT INTO api_keys (secret, owner) VALUES ('key', 'owner')",
+                    "UPDATE api_keys SET secret = 'key' WHERE id = 1"] {
+                    refused(sql(&snapshot, &policy, query), NyCode::MaskedExpression, query);
+                }
+                if nulls_equal {
+                    for query in ["INSERT INTO api_keys (secret, owner) VALUES (NULL, NULL)",
+                        "INSERT INTO api_keys (id) VALUES (1)"] {
+                        refused(sql(&snapshot, &policy, query), NyCode::MaskedExpression, query);
+                    }
+                    if schema == "public" {
+                        refused(sql(&snapshot, &policy, "INSERT INTO api_keys (secret) VALUES (DEFAULT)"), NyCode::MaskedExpression, "default");
+                    }
+                }
+                let native_null = |policy: &Policy| {
+                    let operation = mutation::Operation::Insert(write("api_keys", &["id"], vec![text("1")]));
+                    let lowered = lower_mutation(&Mutation { operation: Some(operation) }, &snapshot, policy).unwrap();
+                    check(&lowered.stmt, policy, &snapshot)
+                };
+                let warnings = crate::policy::validate::constraint_warnings(&policy, &snapshot);
+                assert!(warnings.iter().any(|w| w.message.contains("refused")));
+                if schema.is_empty() && nulls_equal {
+                    refused(native_null(&policy), NyCode::MaskedExpression, "native omitted masked key");
+                }
+                allow(&mut policy, schema, "api_keys", "owner");
+                let warnings = crate::policy::validate::constraint_warnings(&policy, &snapshot);
+                assert!(!warnings.iter().any(|w| w.message.contains("refused")));
+                assert_eq!(warnings.len(), 2);
+                if schema.is_empty() { assert!(native_null(&policy).is_ok()); }
+                for query in ["INSERT INTO api_keys (secret, owner) VALUES ('key', 'owner')",
+                    "INSERT INTO api_keys (secret, owner) VALUES (NULL, NULL)",
+                    "INSERT INTO api_keys (id) VALUES (1)"] {
+                    assert!(sql(&snapshot, &policy, query).is_ok(), "{query}");
+                }
+                if schema == "public" {
+                    assert!(sql(&snapshot, &policy, "INSERT INTO api_keys (secret) VALUES (DEFAULT)").is_ok());
+                }
+            }
+        }
+    }
+    #[test]
+    fn composite_foreign_keys_require_opt_in_on_both_sides_paired_or_unpaired() {
+        for schema in ["public", ""] {
+            for paired in [false, true] {
+                let (snapshot, mut policy) = fixture(schema);
+                let parent = col(schema, "api_keys", "secret");
+                let child = col(schema, "redemptions", "key_secret");
+                policy.columns.insert(child.clone(), Treatment::Masked { placeholder: None });
+                let fk = |referenced| ConstraintCoverage {
+                    schema: schema.into(), table: if referenced { "api_keys" } else { "redemptions" }.into(),
+                    kind: if referenced { ConstraintKind::FkReferenced } else { ConstraintKind::FkReferencing },
+                    name: "composite_fk".into(),
+                    columns: if referenced { vec!["secret".into(), "owner".into()] } else { vec!["key_secret".into(), "id".into()] },
+                    other: if referenced { vec![child.clone(), col(schema, "redemptions", "id")] } else { vec![parent.clone(), col(schema, "api_keys", "owner")] },
+                    inexact: false, nulls_equal: false, paired,
+                };
+                let snapshot = snapshot.with_constraints(vec![fk(false), fk(true)]);
+                let queries = ["INSERT INTO redemptions (id, key_secret) VALUES (1, 'key')",
+                    "UPDATE api_keys SET secret = 'key' WHERE id = 1", "DELETE FROM api_keys WHERE id = 1"];
+                let native = |policy: &Policy| {
+                    let operation = mutation::Operation::Insert(write("redemptions", &["id", "key_secret"], vec![text("1"), text("key")]));
+                    let lowered = lower_mutation(&Mutation { operation: Some(operation) }, &snapshot, policy).unwrap();
+                    check(&lowered.stmt, policy, &snapshot)
+                };
+                for first in [parent.clone(), child.clone()] {
+                    policy.allow_masked_key_writes.clear();
+                    policy.allow_masked_key_writes.insert(first);
+                    for query in queries {
+                        refused(sql(&snapshot, &policy, query), NyCode::MaskedExpression, query);
+                    }
+                    if schema.is_empty() {
+                        refused(native(&policy), NyCode::MaskedExpression, "native composite FK");
+                    }
+                }
+                policy.allow_masked_key_writes.extend([parent, child]);
+                if schema.is_empty() { assert!(native(&policy).is_ok()); }
+                for query in queries {
+                    assert!(sql(&snapshot, &policy, query).is_ok(), "{query} paired={paired}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn unresolved_foreign_keys_and_generated_masks_do_not_inherit_opt_in() {
+        let (snapshot, mut policy) = fixture("public");
+        allow(&mut policy, "public", "api_keys", "secret");
+        let mut constraints = snapshot.constraints.clone();
+        let fk = constraints.iter_mut().find(|c| c.name == "redemptions_key_fkey" && c.kind == ConstraintKind::FkReferencing).unwrap();
+        fk.other.clear();
+        let snapshot = snapshot.with_constraints(constraints);
+        refused(sql(&snapshot, &policy, "INSERT INTO redemptions (key_secret) VALUES ('key')"), NyCode::MaskedExpression, "unknown side");
+        let child = col("public", "redemptions", "key_secret");
+        policy.columns.insert(child.clone(), Treatment::Masked { placeholder: None });
+        let delete = "DELETE FROM notes WHERE id = 1";
+        refused(sql(&snapshot, &policy, delete), NyCode::MaskedExpression, "unresolved masked FK before opt-in");
+        policy.allow_masked_key_writes.insert(child);
+        refused(sql(&snapshot, &policy, delete), NyCode::MaskedExpression, "unresolved masked FK after opt-in");
+        allow(&mut policy, "public", "promos", "code");
+        refused(sql(&snapshot, &policy, "INSERT INTO promos (code) VALUES ('key')"), NyCode::MaskedExpression, "generated mask");
+        // The generated column requires its own explicit mask and acknowledgement.
+        let generated = col("public", "promos", "code_lower");
+        policy.columns.insert(generated.clone(), Treatment::Masked { placeholder: None });
+        policy.allow_masked_key_writes.insert(generated);
+        assert!(sql(&snapshot, &policy, "INSERT INTO promos (code) VALUES ('key')").is_ok());
     }
 }

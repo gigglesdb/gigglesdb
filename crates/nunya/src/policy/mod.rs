@@ -236,6 +236,10 @@ pub struct Policy {
     /// Columns released only through a JSON path filter; their treatment stays Masked.
     #[serde(skip)]
     pub json_filters: BTreeMap<ColumnRef, JsonColumnFilter>,
+    /// Explicit masked columns whose constraint-related write restriction is waived.
+    /// This grants no read or general write permission and is not inherited.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub allow_masked_key_writes: std::collections::BTreeSet<ColumnRef>,
     /// Columns.
     pub columns: BTreeMap<ColumnRef, Treatment>,
     /// Domains.
@@ -275,6 +279,12 @@ impl Policy {
     /// Return the treatment of a fully qualified column.
     pub fn treatment(&self, c: &ColumnRef) -> Option<&Treatment> {
         self.columns.get(c)
+    }
+    /// Whether this explicit masked column accepts constraint-related disclosure.
+    pub fn allows_masked_key_writes(&self, c: &ColumnRef) -> bool {
+        self.allow_masked_key_writes.contains(c)
+            && matches!(self.treatment(c), Some(Treatment::Masked { .. }))
+            && self.json_filter(c).is_none()
     }
     /// Return the blind domain of a column, if any.
     pub fn domain_of(&self, c: &ColumnRef) -> Option<&DomainName> {

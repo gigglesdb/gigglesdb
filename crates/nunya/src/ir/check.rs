@@ -120,7 +120,9 @@ fn written(write: &WriteTarget) -> Written {
         _ => Written::Chosen,
     }
 }
-/// Policy protection of a column a constraint compares; unlisted is masked.
+/// Protection for constraint checks only; unlisted is masked. An explicit
+/// opt-in accepts disclosure for this column alone. All involved columns,
+/// including generated sources and both FK sides, still participate.
 #[derive(Clone, PartialEq)]
 enum Protection<'a> {
     Plain,
@@ -130,6 +132,9 @@ enum Protection<'a> {
 fn protection<'a>(policy: &'a Policy, column: &ColumnRef) -> Protection<'a> {
     if policy.json_filter(column).is_some() {
         return Protection::Masked;
+    }
+    if policy.allows_masked_key_writes(column) {
+        return Protection::Plain;
     }
     match policy.treatment(column) {
         Some(Treatment::Show) => Protection::Plain,
@@ -297,8 +302,8 @@ fn null_guard(column: &ColumnRef, coverage: &Coverage, policy: &Policy) -> Resul
         ),
     ))
 }
-/// Whether a constraint over no masked column, whose columns are known on
-/// both sides, may compare written values with stored ones: either it
+/// Whether a constraint over no masked column lacking opt-in, whose columns
+/// are known on both sides, may compare written values with stored ones: either it
 /// involves only plain columns, or it is an exact equality in which every
 /// comparison is one a reader could already make.
 ///
@@ -373,10 +378,13 @@ fn referenced_guard(coverage: &Coverage, table: &str, policy: &Policy) -> Result
     let constraint = coverage.constraint;
     let involved: Vec<&ColumnRef> = coverage.involved().collect();
     let protections: Vec<_> = involved.iter().map(|c| protection(policy, c)).collect();
-    if protections.iter().all(|p| *p == Protection::Plain) {
+    let unresolved = constraint.other.is_empty();
+    // A column's opt-in cannot acknowledge an unknown opposite side. Preserve
+    // the existing plain-only case, but never waive an unresolved masked FK.
+    let unresolved_opt_in = unresolved && involved.iter().any(|c| policy.allows_masked_key_writes(c));
+    if !unresolved_opt_in && protections.iter().all(|p| *p == Protection::Plain) {
         return Ok(());
     }
-    let unresolved = constraint.other.is_empty();
     if !unresolved && equality_allowed(coverage, policy, false) {
         return Ok(());
     }
@@ -439,7 +447,9 @@ fn delete_guard(stmt: &ResolvedStatement, policy: &Policy, coverages: &[Coverage
 /// value with stored protected values (a membership oracle).
 ///
 /// No value but NULL or DEFAULT may reach any column of a constraint that
-/// involves a masked column (or a foreign key whose other side is unknown).
+/// involves a masked column without its own explicit opt-in (or a foreign
+/// key whose other side is unknown). Opt-in affects only the constraint view;
+/// ordinary information-flow checks continue to use the masked label.
 /// Otherwise a plain value or a token may reach a constraint only as
 /// [`equality_allowed`] says: plain values and same-domain tokens into exact
 /// keys and unique constraints whose blind columns share one domain (plain
@@ -533,6 +543,10 @@ pub(crate) fn restricted_columns<'a>(
         let unresolved = constraint.kind.is_foreign_key() && constraint.other.is_empty();
         for column in coverage.columns.iter().cloned() {
             let restricted = match protection(policy, &column) {
+                Protection::Plain if policy.allows_masked_key_writes(&column) => {
+                    let allowed = !unresolved && equality_allowed(&coverage, policy, false);
+                    (!allowed).then_some(true)
+                }
                 Protection::Plain => None,
                 Protection::Masked => Some(true),
                 Protection::Blind(_) => {
@@ -543,7 +557,8 @@ pub(crate) fn restricted_columns<'a>(
             let Some(masked) = restricted else {
                 continue;
             };
-            let nulls_refused = masked && null_equal(constraint);
+            let nulls_refused = masked && null_equal(constraint)
+                && coverage.columns.iter().any(|c| protection(policy, c) == Protection::Masked);
             match seen.get(&column) {
                 None => {
                     seen.insert(column.clone(), out.len());
@@ -1164,6 +1179,7 @@ mod tests {
         let policy = Policy {
             retired_domains: Default::default(),
             json_filters: Default::default(),
+            allow_masked_key_writes: Default::default(),
             columns,
             domains: ["email", "phone"]
                 .into_iter()

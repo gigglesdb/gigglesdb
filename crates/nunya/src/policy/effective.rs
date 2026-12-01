@@ -224,7 +224,15 @@ pub fn served_policy(
 ) -> Policy {
     let mut policy = doc.policy.clone();
     policy.json_filters.clear();
-    policy.columns = effective_all(doc, snapshot, bindings)
+    let treatments = effective_all(doc, snapshot, bindings);
+    // Only an explicit mask may waive this column's constraint restriction.
+    // Identity repair and inherited/generated masks never inherit the waiver.
+    policy.allow_masked_key_writes.retain(|column| {
+        doc.policy.allows_masked_key_writes(column)
+            && treatments.get(column)
+                .is_some_and(|(e, o)| *o == Origin::Explicit && matches!(e, Effective::Masked { .. }))
+    });
+    policy.columns = treatments
         .into_iter()
         .map(|(column, (effective, origin))| {
             if origin == Origin::JsonPaths {
@@ -527,6 +535,32 @@ pub(crate) mod tests {
     };
 
     #[test]
+    fn masked_key_write_opt_in_is_withheld_during_identity_repair() {
+        use crate::{
+            policy::bindings,
+            schema::ColumnId,
+            state::{model::RouteId, store::RedbStore},
+            token::keys::RootKey,
+        };
+        let column = ColumnRef { schema: "public".into(), table: "t".into(), column: "secret".into() };
+        let identity = ColumnId::Pg { relation_oid: 19, attnum: 1 };
+        let snapshot = snapshot(vec![(column.clone(), ColumnType::Text)])
+            .with_column_ids(BTreeMap::from([(column.clone(), identity.clone())]));
+        let mut doc = document(RouteDefault::Tokenize);
+        doc.policy.columns.insert(column.clone(), Treatment::Masked { placeholder: None });
+        doc.policy.allow_masked_key_writes.insert(column.clone());
+        let path = std::env::temp_dir().join(format!("masked-writes-{}", bindings::generate_domain_name().unwrap().0));
+        std::fs::create_dir_all(&path).unwrap();
+        let store = RedbStore::open(&path, &RootKey::from_hex(&"01".repeat(32)).unwrap()).unwrap();
+        let route = RouteId::new("masked-writes-test").unwrap();
+        let mut bindings = bindings::refresh(&store, &route, &doc, &snapshot).unwrap();
+        assert!(served_policy(&doc, &snapshot, &bindings).allows_masked_key_writes(&column));
+        bindings.get_mut(&identity).unwrap().status = BindingStatus::NeedsRepair;
+        assert!(!served_policy(&doc, &snapshot, &bindings).allows_masked_key_writes(&column));
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn served_legacy_fills_snapshot_and_drops_absent_rules() {
         let entries = type_entries();
         let snapshot = snapshot(entries.clone());
@@ -790,6 +824,7 @@ pub(crate) mod tests {
             policy: Policy {
                 retired_domains: Default::default(),
                 json_filters: Default::default(),
+                allow_masked_key_writes: Default::default(),
                 columns: BTreeMap::new(),
                 domains: BTreeMap::new(),
                 snapshot_max_age_ms: 60000,

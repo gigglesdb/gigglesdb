@@ -136,6 +136,8 @@ pub struct Summary {
     pub newly_tokenized: usize,
     /// Changed token domains.
     pub domain_changes: usize,
+    /// Changed masked-key write opt-ins.
+    pub masked_key_write_changes: usize,
     /// Added links.
     pub links_added: usize,
     /// Removed links.
@@ -154,6 +156,8 @@ pub struct PolicyDiff {
     pub newly_tokenized: Vec<Value>,
     /// Columns changing token domain.
     pub domain_changes: Vec<Value>,
+    /// Columns changing explicit masked-key write opt-in.
+    pub masked_key_write_changes: Vec<Value>,
     /// Canonical added link sets.
     pub links_added: Vec<Value>,
     /// Canonical removed link sets.
@@ -254,6 +258,13 @@ pub fn diff(
             d.repairs_needed.push(entry);
         }
     }
+    for c in before.policy.allow_masked_key_writes.union(&after.policy.allow_masked_key_writes) {
+        let old = before.policy.allows_masked_key_writes(c);
+        let new = after.policy.allows_masked_key_writes(c);
+        if old != new {
+            d.masked_key_write_changes.push(json!({"schema":c.schema,"table":c.table,"column":c.column,"before":old,"after":new}));
+        }
+    }
     let old = links(before);
     let new = links(after);
     d.links_added = new
@@ -275,6 +286,7 @@ pub fn diff(
         newly_masked: d.newly_masked.len(),
         newly_tokenized: d.newly_tokenized.len(),
         domain_changes: d.domain_changes.len(),
+        masked_key_write_changes: d.masked_key_write_changes.len(),
         links_added: d.links_added.len(),
         links_removed: d.links_removed.len(),
         repairs_needed: d.repairs_needed.len(),
@@ -340,6 +352,33 @@ mod tests {
         assert_eq!(d.summary.newly_tokenized, 0);
         assert_eq!(d.summary.repairs_needed, 2);
         assert!(d.domain_changes.is_empty());
+    }
+    #[test]
+    fn masked_key_write_changes_are_previewed_revocable_and_warned() {
+        let snapshot = snapshot();
+        let bindings = RouteBindings::default();
+        let mut before = doc("show");
+        let c = ColumnRef { schema: "public".into(), table: "accounts".into(), column: "a_sensitive_name".into() };
+        before.policy.columns.insert(c.clone(), Treatment::Masked { placeholder: Some("PRIVATE_PLACEHOLDER".into()) });
+        let mut after = before.clone();
+        after.policy.allow_masked_key_writes.insert(c.clone());
+        let preview = diff(&before, &after, &snapshot, &bindings);
+        assert_eq!(preview.summary.masked_key_write_changes, 1);
+        assert_eq!(preview.masked_key_write_changes[0]["before"], false);
+        assert_eq!(preview.masked_key_write_changes[0]["after"], true);
+        assert!(!serde_json::to_string(&preview).unwrap().contains("PRIVATE_PLACEHOLDER"));
+        let old = effective::served_policy(&before, &snapshot, &bindings);
+        let new = effective::served_policy(&after, &snapshot, &bindings);
+        assert!(new.allows_masked_key_writes(&c));
+        assert!(!super::super::fence::tightens(&old, &new));
+        assert!(super::super::fence::tightens(&new, &old));
+        let warnings = super::super::validate::constraint_warnings(&new, &snapshot);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("confirm whether a submitted value exists"));
+        assert!(super::super::validate::validate(&new, &snapshot).is_ok());
+        after.policy.columns.insert(c.clone(), Treatment::Show);
+        assert!(super::super::validate::validate(&after.policy, &snapshot).is_err());
+        assert!(!effective::served_policy(&after, &snapshot, &bindings).allows_masked_key_writes(&c));
     }
     #[test]
     fn adding_mask_is_value_free() {

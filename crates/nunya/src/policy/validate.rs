@@ -63,6 +63,12 @@ pub fn validate(policy: &Policy, snapshot: &Snapshot) -> Result<(), Vec<PolicyEr
             error(&mut errors, &format!("domain {}", domain.0), "invalid text padding");
         }
     }
+    for column in &policy.allow_masked_key_writes {
+        if !policy.allows_masked_key_writes(column) {
+            error(&mut errors, &format!("column {}", column_name(column)),
+                "allow_masked_key_writes requires explicit masked treatment without json_path");
+        }
+    }
     let mut families: BTreeMap<&DomainName, Vec<(ColumnType, &ColumnRef)>> = BTreeMap::new();
     for (column, treatment) in &policy.columns {
         if matches!(treatment, Treatment::Show) {
@@ -364,7 +370,7 @@ pub fn dependent_warnings(snapshot: &Snapshot) -> Vec<PolicyWarning> {
 /// restricts because a constraint would compare a written value with stored
 /// protected values.
 pub fn constraint_warnings(policy: &Policy, snapshot: &Snapshot) -> Vec<PolicyWarning> {
-    crate::ir::check::restricted_columns(policy, snapshot)
+    let mut warnings: Vec<_> = crate::ir::check::restricted_columns(policy, snapshot)
         .into_iter()
         .map(|r| {
             let (treatment, refused) = if r.nulls_refused {
@@ -386,7 +392,11 @@ pub fn constraint_warnings(policy: &Policy, snapshot: &Snapshot) -> Vec<PolicyWa
                 ),
             }
         })
-        .collect()
+        .collect();
+    warnings.extend(policy.allow_masked_key_writes.iter().filter(|c| policy.allows_masked_key_writes(c)).map(|column| PolicyWarning {
+        message: format!("masked column {} enables allow_masked_key_writes; uniqueness and constraint outcomes can confirm whether a submitted value exists; other protected columns and permissions still apply", column_name(column)),
+    }));
+    warnings
 }
 
 /// A names-only advisory about a valid identity-anchored declaration.
@@ -509,6 +519,7 @@ mod tests {
         let mut policy = Policy {
             retired_domains: Default::default(),
             json_filters: Default::default(),
+            allow_masked_key_writes: Default::default(),
             columns: BTreeMap::new(),
             domains: BTreeMap::new(),
             snapshot_max_age_ms: 60000,
@@ -749,6 +760,7 @@ mod tests {
         let policy = Policy {
             retired_domains: Default::default(),
             json_filters: Default::default(),
+            allow_masked_key_writes: Default::default(),
             columns: [(
                 ColumnRef {
                     schema: "missing".into(),

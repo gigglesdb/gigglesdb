@@ -508,6 +508,7 @@ mod tests {
                     Treatment::Blind { domain },
                 ),
             ]),
+            allow_masked_key_writes: Default::default(),
             json_filters: BTreeMap::from([(column, JsonColumnFilter { mode, rules })]),
             domains: BTreeMap::new(),
             retired_domains: Default::default(),
