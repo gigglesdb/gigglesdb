@@ -1072,7 +1072,7 @@ impl NunyaSpanner {
         let result = if decode {
             self.ctx.codec.decode_checked(keys, domain, ty, range, &value, &policy.retired_domains)
         } else {
-            self.ctx.codec.encode(keys, domain, ty, range, &value)
+            self.ctx.codec.encode_configured(keys, domain, ty, policy.domains.get(domain), &value)
         }
         .map_err(status)?;
         values::to_proto(if decode { wire_ty } else { &token_ty }, &result).map_err(status)
@@ -1199,11 +1199,11 @@ impl NunyaSpanner {
     ) -> Result<Vec<String>, Status> {
         let keys = &who.keys;
         stream::rewrite_row(row, &plan.outputs, types, &mut |domain, ty, value| {
-            ctx.codec.encode(
+            ctx.codec.encode_configured(
                 keys,
                 domain,
                 ty,
-                policy.domains.get(domain).and_then(|d| d.range.as_ref()),
+                policy.domains.get(domain),
                 value,
             )
         }, &mut |filter, bytes, released| {
@@ -1371,8 +1371,8 @@ impl NunyaSpanner {
         }
         let wire_ty = if ty.is_textual() { &ColumnType::Text } else { &ty };
         let value = values::from_proto(wire_ty, &value).map_err(|e| e.code)?;
-        let value = self.ctx.codec.encode(
-            &who.keys, domain, &ty, setting.range.as_ref(), &value,
+        let value = self.ctx.codec.encode_configured(
+            &who.keys, domain, &ty, Some(setting), &value,
         ).map_err(|e| e.code)?;
         let value = values::to_proto(&wire_ty.token_type(), &value).map_err(|e| e.code)?;
         self.ctx.serving_state().record_tokenization(who.session, domain, &limits)
@@ -3027,6 +3027,7 @@ mod tests {
                 domains: BTreeMap::from([(
                     domain(),
                     DomainSettings {
+                        text_padding: Default::default(),
                         tokenize: TokenizeSetting::On {
                             limit_per_session: 10,
                             limit_per_principal: 100,
@@ -3809,6 +3810,38 @@ mod tests {
                 .contains("NY001")
         );
         assert!(f.fake.commits.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn padding_spanner_rows_explicit_and_conversion_use_domain_configuration() {
+        use crate::value::SqlValue;
+        let f = Fixture::new().await;
+        let mut policy = (**f.svc.ctx.policy.read().unwrap()).clone();
+        policy.domains.get_mut(&domain()).unwrap().text_padding = crate::policy::TextPadding::Fixed { bytes: 80 };
+        *f.svc.ctx.policy.write().unwrap() = Arc::new(policy.clone());
+        let who = f.svc.authenticate(&f.request((), "alice")).unwrap();
+        let plain = SqlValue::Text("private@example.com".into());
+        let expected = f.svc.ctx.codec.encode_configured(&who.keys, &domain(), &ColumnType::Text,
+            policy.domains.get(&domain()), &plain).unwrap();
+        let SqlValue::Text(expected) = expected else { panic!() };
+        for streaming in [false, true] {
+            if streaming {
+                *f.fake.parts.lock().unwrap() = Some(vec![PartialResultSet {
+                    metadata: Some(ResultSetMetadata { row_type: Some(StructType { fields: vec![struct_type::Field {
+                        name: "email".into(), r#type: Some(Type { code: TypeCode::String as i32, ..Default::default() }),
+                    }] }), ..Default::default() }),
+                    values: vec![text("private@example.com")], ..Default::default()
+                }]);
+            }
+            let request = f.query("SELECT email FROM customers").await;
+            let result = tokenize_rpc(&f, request, streaming).await.unwrap();
+            assert_eq!(result.rows[0].values[0], text(&expected));
+            let request = f.query("SELECT nunya_tokenize('email', 'private@example.com')").await;
+            let result = tokenize_rpc(&f, request, streaming).await.unwrap();
+            assert_eq!(result.rows[0].values[0], text(&expected));
+        }
+        assert_eq!(f.svc.convert(&who, &policy, &domain(), &ColumnType::Text, &text("private@example.com"), false).unwrap(), text(&expected));
+        policy.domains.get_mut(&domain()).unwrap().text_padding = crate::policy::TextPadding::None {};
+        assert_eq!(f.svc.convert(&who, &policy, &domain(), &ColumnType::Text, &text(&expected), true).unwrap(), text("private@example.com"));
     }
     #[tokio::test]
     async fn blind_string_is_tokenized() {

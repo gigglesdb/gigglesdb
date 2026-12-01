@@ -28,6 +28,7 @@ fn domains() -> BTreeMap<DomainName, DomainSettings> {
     BTreeMap::from([(
         DomainName("email".into()),
         DomainSettings {
+            text_padding: Default::default(),
             tokenize: TokenizeSetting::Off,
             range: None,
         },

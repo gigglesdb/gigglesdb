@@ -146,11 +146,11 @@ impl Filter<'_> {
                     .domains
                     .get(domain)
                     .ok_or_else(|| refuse("missing JSON token domain"))?;
-                let token = self.codec.encode(
+                let token = self.codec.encode_configured(
                     self.keys,
                     domain,
                     &column_type,
-                    settings.range.as_ref(),
+                    Some(settings),
                     &plain,
                 )?;
                 let rendered = match (ty, &token) {
@@ -326,6 +326,7 @@ mod tests {
         BTreeMap::from([(
             DomainName("email".into()),
             DomainSettings {
+                text_padding: Default::default(),
                 tokenize: TokenizeSetting::Off,
                 range: None,
             },
@@ -357,6 +358,17 @@ mod tests {
         JsonOutput::Document(text.as_bytes().to_vec())
     }
 
+    #[test]
+    fn padding_json_leaf_uses_domain_configuration() {
+        let mut configured = domains();
+        configured.values_mut().next().unwrap().text_padding = crate::policy::TextPadding::Fixed { bytes: 3 };
+        let rules = [blind("$.a", JsonTokenType::Text)];
+        assert!(run_with(&rules, JsonMode::Tokenize, r#"{"a":"four"}"#, &configured).is_err());
+        let JsonOutput::Document(bytes) = run_with(&rules, JsonMode::Tokenize, r#"{"a":"ok"}"#, &configured).unwrap() else { panic!() };
+        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let token = SqlValue::Text(document["a"].as_str().unwrap().into());
+        assert_eq!(StandardCodec.decode(&ScopeKeys::new([7;32]), &DomainName("email".into()), &ColumnType::Text, None, &token).unwrap(), SqlValue::Text("ok".into()));
+    }
     #[test]
     fn root_leaf_checks_shape_and_matches_document_tokens() {
         for mode in [JsonMode::Show, JsonMode::Tokenize] {
@@ -661,6 +673,7 @@ mod tests {
         let domains = BTreeMap::from([(
             DomainName("email".into()),
             DomainSettings {
+                text_padding: Default::default(),
                 tokenize: TokenizeSetting::Off,
                 range: Some(TypeRange {
                     min: 0,

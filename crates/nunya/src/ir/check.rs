@@ -1171,6 +1171,7 @@ mod tests {
                     (
                         domain(name),
                         DomainSettings {
+                            text_padding: Default::default(),
                             tokenize: TokenizeSetting::On {
                                 limit_per_session: 0,
                                 limit_per_principal: 1,

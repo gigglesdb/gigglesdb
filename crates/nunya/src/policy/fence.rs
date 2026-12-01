@@ -263,12 +263,29 @@ mod tests {
     }
 
     #[test]
+    fn padding_changes_bump_release_epoch() {
+        use crate::policy::{DomainSettings, TokenizeSetting, TextPadding};
+        let mut old = policy(Treatment::Show);
+        let domain = DomainName("sample".into());
+        old.domains.insert(domain.clone(), DomainSettings {
+            text_padding: TextPadding::default(), tokenize: TokenizeSetting::Off, range: None,
+        });
+        let mut new = old.clone();
+        new.domains.get_mut(&domain).unwrap().text_padding = TextPadding::Fixed { bytes: 80 };
+        let fence = RevisionFence::default();
+        let slot = fence.register();
+        assert_eq!(slot.begin(&fence), 1);
+        assert_eq!(fence.publish(&old, &new), Some(2));
+        assert_eq!(fence.lagging(2), 1);
+        assert!(tightens(&new, &old));
+    }
+    #[test]
     fn changed_domain_settings_tighten() {
         use crate::policy::{DomainSettings, TokenizeSetting, TypeRange};
         let old = policy(Treatment::Show);
         let mut new = old.clone();
         let domain = DomainName("a".into());
-        new.domains.insert(domain.clone(), DomainSettings { tokenize: TokenizeSetting::Off, range: None });
+        new.domains.insert(domain.clone(), DomainSettings { text_padding: Default::default(), tokenize: TokenizeSetting::Off, range: None });
         // Adding or dropping an unused domain discloses nothing by itself.
         assert!(!tightens(&old, &new));
         assert!(!tightens(&new, &old));

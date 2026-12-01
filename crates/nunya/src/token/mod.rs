@@ -114,6 +114,17 @@ impl std::fmt::Debug for ScopeKeys {
 }
 /// Typed token conversion; implementations must return Null unchanged in both directions.
 pub trait TokenCodec {
+    /// Encode using the current domain settings; non-text codecs retain their format.
+    fn encode_configured(
+        &self,
+        keys: &ScopeKeys,
+        domain: &DomainName,
+        ty: &ColumnType,
+        settings: Option<&crate::policy::DomainSettings>,
+        value: &SqlValue,
+    ) -> Result<SqlValue, Refusal> {
+        self.encode(keys, domain, ty, settings.and_then(|s| s.range.as_ref()), value)
+    }
     /// Encode a value for a domain; Null passes through unchanged.
     fn encode(
         &self,
@@ -207,6 +218,20 @@ impl StandardCodec {
 }
 
 impl TokenCodec for StandardCodec {
+    fn encode_configured(
+        &self,
+        keys: &ScopeKeys,
+        domain: &DomainName,
+        ty: &ColumnType,
+        settings: Option<&crate::policy::DomainSettings>,
+        value: &SqlValue,
+    ) -> Result<SqlValue, Refusal> {
+        if ty.is_textual() {
+            text::encode_padded(keys, domain, value, settings.map(|s| s.text_padding).unwrap_or_default())
+        } else {
+            self.encode(keys, domain, ty, settings.and_then(|s| s.range.as_ref()), value)
+        }
+    }
     fn encode(
         &self,
         keys: &ScopeKeys,

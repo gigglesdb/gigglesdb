@@ -28,7 +28,7 @@ pub(super) fn convert(
     let derived = ScopeKeys::new(*subkey(keys, domain, purpose));
     let number = if decode {
         let SqlValue::Text(_) = value else { return Err(bad()); };
-        let SqlValue::Text(clear) = text::convert(&derived, domain, value, true)? else { return Err(bad()); };
+        let SqlValue::Text(clear) = text::convert_v1(&derived, domain, value, true)? else { return Err(bad()); };
         let number: i64 = clear.parse().map_err(|_| bad())?;
         if clear != number.to_string() { return Err(bad()); }
         number
@@ -43,7 +43,7 @@ pub(super) fn convert(
         return Err(if decode { bad() } else { Refusal::new(NyCode::BlindOperation, "temporal value outside range") });
     }
     if !decode {
-        return text::convert(&derived, domain, &SqlValue::Text(number.to_string()), false);
+        return text::convert_v1(&derived, domain, &SqlValue::Text(number.to_string()), false);
     }
     Ok(match ty {
         ColumnType::Date => SqlValue::Date(i32::try_from(number).map_err(|_| bad())?),

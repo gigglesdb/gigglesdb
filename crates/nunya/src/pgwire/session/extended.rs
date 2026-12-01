@@ -549,11 +549,11 @@ impl Session {
                             .statements_allowed
                             .fetch_add(1, Ordering::Relaxed);
                         let mut record = self.record(&p.sql, Outcome::Allowed);
-                        let token = self.ctx.codec.encode(
+                        let token = self.ctx.codec.encode_configured(
                             &self.keys,
                             domain,
                             ty,
-                            settings.range.as_ref(),
+                            Some(settings),
                             portal_state.token_value.as_ref().ok_or_else(protocol)?,
                         )?;
                         let text = if matches!(token, SqlValue::Null) {

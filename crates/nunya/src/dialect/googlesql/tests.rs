@@ -433,6 +433,7 @@ fn exact_tokenize_shape() {
         policy.domains.insert(
             domain.clone(),
             crate::policy::DomainSettings {
+                text_padding: Default::default(),
                 tokenize: crate::policy::TokenizeSetting::On {
                     limit_per_session: 10,
                     limit_per_principal: 10,

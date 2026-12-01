@@ -61,9 +61,44 @@ pub struct TypeRange {
     /// Inclusive upper bound.
     pub max: i64,
 }
+/// Authenticated padding policy for variable-length text tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TextPadding {
+    /// Power-of-two padded payloads, with a configurable minimum.
+    Bucket {
+        /// Minimum padded payload bytes, including the two-byte length.
+        #[serde(default = "default_padding_minimum")]
+        minimum: u16,
+    },
+    /// Fixed maximum UTF-8 text bytes; larger values are refused.
+    Fixed {
+        /// Maximum text bytes, in 1..=254.
+        bytes: u16,
+    },
+    /// Expose exact UTF-8 byte lengths through token lengths.
+    None {},
+}
+fn default_padding_minimum() -> u16 { 32 }
+impl Default for TextPadding {
+    fn default() -> Self { Self::Bucket { minimum: 32 } }
+}
+impl TextPadding {
+    /// Validate public settings, including programmatically constructed policies.
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Bucket { minimum } => matches!(minimum, 32 | 64 | 128 | 256),
+            Self::Fixed { bytes } => (1..=254).contains(&bytes),
+            Self::None {} => true,
+        }
+    }
+}
 /// Domain settings.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DomainSettings {
+    /// Padding for newly encoded variable-length text; decoding is self-describing.
+    #[serde(default)]
+    pub text_padding: TextPadding,
     /// Tokenize.
     pub tokenize: TokenizeSetting,
     /// Range.

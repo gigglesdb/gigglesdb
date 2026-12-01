@@ -154,6 +154,7 @@ fn cross_domain_policy_rules() {
     policy.domains.insert(
         phone,
         DomainSettings {
+            text_padding: Default::default(),
             tokenize: TokenizeSetting::On {
                 limit_per_session: 20,
                 limit_per_principal: 200,

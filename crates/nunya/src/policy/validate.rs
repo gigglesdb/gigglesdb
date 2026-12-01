@@ -58,6 +58,11 @@ fn dependent_kind(kind: &DependentKind) -> &'static str {
 /// Collect policy/schema mismatches and unsafe dependents without exposing values.
 pub fn validate(policy: &Policy, snapshot: &Snapshot) -> Result<(), Vec<PolicyError>> {
     let mut errors = vec![];
+    for (domain, settings) in &policy.domains {
+        if !settings.text_padding.is_valid() {
+            error(&mut errors, &format!("domain {}", domain.0), "invalid text padding");
+        }
+    }
     let mut families: BTreeMap<&DomainName, Vec<(ColumnType, &ColumnRef)>> = BTreeMap::new();
     for (column, treatment) in &policy.columns {
         if matches!(treatment, Treatment::Show) {
@@ -513,6 +518,7 @@ mod tests {
         policy.domains.insert(
             domain.clone(),
             DomainSettings {
+                text_padding: Default::default(),
                 tokenize: TokenizeSetting::Off,
                 range: None,
             },
@@ -724,6 +730,7 @@ mod tests {
         policy.domains.insert(
             DomainName("unused".into()),
             DomainSettings {
+                text_padding: Default::default(),
                 tokenize: TokenizeSetting::Off,
                 range: Some(TypeRange { min: 2, max: 1 }),
             },
@@ -975,6 +982,7 @@ mod generated_tests {
         // domain when one is bound, otherwise withheld.
         let domain = DomainName("codes".into());
         doc.policy.domains.insert(domain.clone(), crate::policy::DomainSettings {
+            text_padding: Default::default(),
             tokenize: crate::policy::TokenizeSetting::Off,
             range: None,
         });
@@ -1031,6 +1039,7 @@ mod generated_tests {
         // A blind rule reading a masked column is weaker as well.
         let domain = DomainName("codes".into());
         doc.policy.domains.insert(domain.clone(), crate::policy::DomainSettings {
+            text_padding: Default::default(),
             tokenize: crate::policy::TokenizeSetting::Off,
             range: None,
         });
@@ -1098,6 +1107,7 @@ mod generated_tests {
         let mut doc = default_doc();
         doc.route_default = RouteDefault::Show;
         doc.policy.domains.insert(domain.clone(), crate::policy::DomainSettings {
+            text_padding: Default::default(),
             tokenize: crate::policy::TokenizeSetting::Off,
             range: None,
         });

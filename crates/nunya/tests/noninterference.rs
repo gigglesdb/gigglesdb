@@ -194,7 +194,7 @@ impl Canonical {
                 row.iter()
                     .enumerate()
                     .map(|(i, value)| match (value, outputs.get(i)) {
-                        (Some(token), Some(OutputRewrite::Tokenize { domain, .. })) => {
+                        (Some(token), Some(OutputRewrite::Tokenize { domain, ty })) => {
                             let body = token
                                 .strip_prefix(&format!("tok_{}_", domain.0))
                                 .unwrap_or_else(|| {
@@ -210,8 +210,13 @@ impl Canonical {
                                 .unwrap_or_else(|_| {
                                     panic!("NI token encoding was invalid: seed={seed}")
                                 });
+                            let valid_sizes: &[usize] = if ty.is_temporal() {
+                                &[32, 48, 80, 144, 272]
+                            } else {
+                                &[52, 84, 148, 276]
+                            };
                             assert!(
-                                [32, 48, 80, 144, 272].contains(&decoded.len()),
+                                valid_sizes.contains(&decoded.len()),
                                 "NI token size was invalid: seed={seed}"
                             );
                             let seen = self.domains.entry(domain.0.clone()).or_default();
@@ -447,4 +452,19 @@ async fn gateway_preserves_noninterference() -> TestResult<()> {
         cases - refused
     );
     Ok(())
+}
+
+#[test]
+fn padding_canonicalizer_accepts_default_v2_token_sizes() {
+    use nunya::{policy::DomainName, token::{ScopeKeys, TokenCodec}, value::{ColumnType, SqlValue}};
+    let keys = ScopeKeys::new([17; 32]);
+    let domain = DomainName("sample".into());
+    let output = OutputRewrite::Tokenize { domain: domain.clone(), ty: ColumnType::Text };
+    let mut canonical = Canonical::default();
+    for n in [0, 30, 31, 62, 63, 126, 127, 254] {
+        let SqlValue::Text(token) = StandardCodec.encode(&keys, &domain, &ColumnType::Text, None,
+            &SqlValue::Text("x".repeat(n))).unwrap() else { panic!() };
+        assert!(canonical.rows(&vec![vec![Some(token)]], std::slice::from_ref(&output))[0][0]
+            .as_ref().unwrap().starts_with("token:sample:"));
+    }
 }

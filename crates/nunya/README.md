@@ -278,3 +278,12 @@ subset. List columns explicitly: stars, expression/option/definition columns,
 user-data joins, writes, and SPANNER_SYS are refused. Object names are not hidden
 by policy. Spanner PostgreSQL metadata remains refused. See the [view and column
 allowlist](site/docs/sql.html#information-schema).
+
+Protected variable-length text uses authenticated v2 padding with a default 32-byte
+minimum power-of-two payload bucket and a 254 UTF-8 byte input cap. Per-domain
+`text_padding = { mode = "fixed", bytes = 254 }` hides length within that capacity;
+`{ mode = "none" }` exposes exact length. See the [policy reference](site/docs/policy.html#text-padding)
+for configurable bucket minima, refusals and reload behavior. Equality and frequency
+remain visible. Previously issued v1 tokens still decode; upgrading or changing
+padding can change new deterministic token spellings, so refresh token-string caches.
+Temporal tokens retain their existing representation.

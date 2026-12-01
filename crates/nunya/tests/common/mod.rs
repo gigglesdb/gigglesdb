@@ -83,6 +83,7 @@ pub fn harness_fixture() -> (Snapshot, Policy) {
         domains: BTreeMap::from([(
             domain,
             DomainSettings {
+                text_padding: Default::default(),
                 tokenize: TokenizeSetting::On {
                     limit_per_session: 20,
                     limit_per_principal: 200,

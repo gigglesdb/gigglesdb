@@ -591,11 +591,11 @@ impl Session {
                 let settings = policy.domains.get(domain).ok_or_else(protocol)?;
                 let value = values::decode_text(&ty, text.as_bytes())?;
                 self.record_tokenization(&policy, domain)?;
-                let encoded = self.ctx.codec.encode(
+                let encoded = self.ctx.codec.encode_configured(
                     &self.keys,
                     domain,
                     &ty,
-                    settings.range.as_ref(),
+                    Some(settings),
                     &value,
                 )?;
                 let bytes = values::encode_text(&encoded)?;
@@ -1206,13 +1206,8 @@ fn rewrite_row(
                 } else {
                     values::decode_binary(ty, &bytes)?
                 };
-                let range = policy
-                    .domains
-                    .get(domain)
-                    .ok_or_else(protocol)?
-                    .range
-                    .as_ref();
-                let token = codec.encode(keys, domain, ty, range, &value)?;
+                let settings = policy.domains.get(domain).ok_or_else(protocol)?;
+                let token = codec.encode_configured(keys, domain, ty, Some(settings), &value)?;
                 tokens
                     .push(String::from_utf8(values::encode_text(&token)?).map_err(|_| protocol())?);
                 Some(if format == 0 {
@@ -1789,6 +1784,7 @@ pub(crate) mod tests {
                 domains: [(
                     domain,
                     DomainSettings {
+                        text_padding: Default::default(),
                         tokenize: TokenizeSetting::On {
                             limit_per_session: 2,
                             limit_per_principal: 20,
@@ -3762,6 +3758,31 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn padding_postgres_rows_and_explicit_simple_extended_use_domain_configuration() {
+        for extended in [false, true] {
+            let f = Fixture::new();
+            let mut policy = (**f.ctx.policy.read().unwrap()).clone();
+            policy.domains.get_mut(&DomainName("secret".into())).unwrap().text_padding = crate::policy::TextPadding::Fixed { bytes: 3 };
+            *f.ctx.policy.write().unwrap() = Arc::new(policy);
+            let mut session = f.session();
+            // The shared helper tokenizes a seven-byte synthetic value.
+            assert_eq!(code(&tokenize(&mut session, extended)), "NY002");
+        }
+        let f = Fixture::new();
+        let mut policy = (**f.ctx.policy.read().unwrap()).clone();
+        policy.domains.get_mut(&DomainName("secret".into())).unwrap().text_padding = crate::policy::TextPadding::Fixed { bytes: 80 };
+        *f.ctx.policy.write().unwrap() = Arc::new(policy);
+        let mut session = f.session();
+        session.frontend(Frontend::Query("SELECT value FROM items".into()));
+        session.backend(Backend::RowDescription(vec![field()]));
+        let output = session.backend(Backend::DataRow(vec![Some(b"short".to_vec())]));
+        let Backend::DataRow(row) = &output.client[0] else { panic!("row") };
+        let configured = f.ctx.policy.read().unwrap();
+        let expected = f.ctx.codec.encode_configured(&session.keys, &DomainName("secret".into()), &ColumnType::Text,
+            configured.domains.get(&DomainName("secret".into())), &SqlValue::Text("short".into())).unwrap();
+        assert_eq!(*row[0].as_ref().unwrap(), values::encode_text(&expected).unwrap());
+    }
     #[test]
     fn response_pump_tokenizes_and_checks_shapes() {
         let f = Fixture::new();

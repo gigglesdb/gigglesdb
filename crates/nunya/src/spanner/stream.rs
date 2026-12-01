@@ -572,7 +572,7 @@ mod tests {
     fn apply_json(filter: &crate::policy::JsonColumnFilter, bytes: &[u8], released: &mut Vec<String>) -> Result<crate::json::filter::JsonOutput, Refusal> {
         crate::json::filter::apply_collect(
             &filter.rules, filter.mode, &crate::token::ScopeKeys::new([7;32]), &crate::token::StandardCodec,
-            &std::collections::BTreeMap::from([(DomainName("d".into()), crate::policy::DomainSettings { tokenize: crate::policy::TokenizeSetting::Off, range: None })]),
+            &std::collections::BTreeMap::from([(DomainName("d".into()), crate::policy::DomainSettings { text_padding: Default::default(), tokenize: crate::policy::TokenizeSetting::Off, range: None })]),
             &crate::json::JsonLimits::default(), crate::json::filter::JsonInput { format: crate::json::codec::JsonFormat::SpannerJson, bytes }, released,
         )
     }
@@ -679,7 +679,7 @@ mod extraction_tests {
         JsonColumnFilter { mode: JsonMode::Tokenize, rules: vec![JsonPathRule { column: ColumnRef { schema: "".into(), table: "docs".into(), column: "doc".into() }, path: vec![], treatment }] }
     }
     fn run(row: &mut [Value], filter: JsonColumnFilter, text: bool) -> Result<Vec<String>, Refusal> {
-        rewrite_row(row, &[OutputRewrite::JsonExtract { filter, base: ColumnType::Json, text, keep_empty: false }], &[if text { ColumnType::Text } else { ColumnType::Json }], &mut |_, _, _| unreachable!(), &mut |f, bytes, released| filter::apply_collect(&f.rules, f.mode, &ScopeKeys::new([7;32]), &StandardCodec, &std::collections::BTreeMap::from([(DomainName("d".into()), crate::policy::DomainSettings { tokenize: crate::policy::TokenizeSetting::Off, range: None })]), &JsonLimits::default(), JsonInput { format: JsonFormat::SpannerJson, bytes }, released))
+        rewrite_row(row, &[OutputRewrite::JsonExtract { filter, base: ColumnType::Json, text, keep_empty: false }], &[if text { ColumnType::Text } else { ColumnType::Json }], &mut |_, _, _| unreachable!(), &mut |f, bytes, released| filter::apply_collect(&f.rules, f.mode, &ScopeKeys::new([7;32]), &StandardCodec, &std::collections::BTreeMap::from([(DomainName("d".into()), crate::policy::DomainSettings { text_padding: Default::default(), tokenize: crate::policy::TokenizeSetting::Off, range: None })]), &JsonLimits::default(), JsonInput { format: JsonFormat::SpannerJson, bytes }, released))
     }
     #[test]
     fn query_array_filters_each_json_element_without_plaintext_release() {
@@ -689,7 +689,7 @@ mod extraction_tests {
         rules.rules[0].path = vec![PathSegment::AnyElement, PathSegment::Key("secret".into())];
         let action = OutputRewrite::JsonExtract { filter: rules, base: ColumnType::Array(Box::new(ColumnType::Json)), text: false, keep_empty: true };
         let mut row = [Value { kind: Some(Kind::ListValue(prost_types::ListValue { values: vec![cell("{\"secret\":\"hidden\",\"unknown\":\"hidden-too\"}"), cell("{\"secret\":\"another\"}")] })) }];
-        let tokens = rewrite_row(&mut row, std::slice::from_ref(&action), &[ColumnType::Array(Box::new(ColumnType::Json))], &mut |_, _, _| unreachable!(), &mut |f, bytes, released| filter::apply_collect(&f.rules, f.mode, &ScopeKeys::new([7;32]), &StandardCodec, &std::collections::BTreeMap::from([(domain.clone(), crate::policy::DomainSettings { tokenize: crate::policy::TokenizeSetting::Off, range: None })]), &JsonLimits::default(), JsonInput { format: JsonFormat::SpannerJson, bytes }, released)).unwrap();
+        let tokens = rewrite_row(&mut row, std::slice::from_ref(&action), &[ColumnType::Array(Box::new(ColumnType::Json))], &mut |_, _, _| unreachable!(), &mut |f, bytes, released| filter::apply_collect(&f.rules, f.mode, &ScopeKeys::new([7;32]), &StandardCodec, &std::collections::BTreeMap::from([(domain.clone(), crate::policy::DomainSettings { text_padding: Default::default(), tokenize: crate::policy::TokenizeSetting::Off, range: None })]), &JsonLimits::default(), JsonInput { format: JsonFormat::SpannerJson, bytes }, released)).unwrap();
         assert_eq!(tokens.len(), 2);
         let Some(Kind::ListValue(list)) = &row[0].kind else { panic!("array"); };
         for (entry, token) in list.values.iter().zip(tokens) {

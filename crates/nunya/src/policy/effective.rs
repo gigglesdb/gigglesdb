@@ -297,6 +297,7 @@ pub fn domain_settings(doc: &PolicyDocument, domain: &DomainName) -> DomainSetti
         .get(domain)
         .cloned()
         .unwrap_or(DomainSettings {
+            text_padding: Default::default(),
             tokenize: TokenizeSetting::Off,
             range: None,
         })
@@ -641,6 +642,7 @@ pub(crate) mod tests {
         assert_eq!(
             policy.domains[&domain],
             DomainSettings {
+                text_padding: Default::default(),
                 tokenize: TokenizeSetting::Off,
                 range: None
             }
@@ -764,6 +766,7 @@ pub(crate) mod tests {
         assert_eq!(
             domain_settings(&parsed, &shared),
             DomainSettings {
+                text_padding: Default::default(),
                 tokenize: TokenizeSetting::Off,
                 range: None
             }

@@ -2489,6 +2489,7 @@ mod tests {
                     doc.policy.domains.insert(
                         generated.clone(),
                         super::super::DomainSettings {
+                            text_padding: Default::default(),
                             tokenize: super::super::TokenizeSetting::Off,
                             range: None,
                         },
@@ -2524,6 +2525,7 @@ mod tests {
         doc.policy.domains.insert(
             name("declared"),
             super::super::DomainSettings {
+                text_padding: Default::default(),
                 tokenize: super::super::TokenizeSetting::Off,
                 range: None,
             },

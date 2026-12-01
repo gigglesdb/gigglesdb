@@ -3024,6 +3024,36 @@ pub(crate) mod tests {
         assert_eq!(hub.import_policy(&route, "admin", None).unwrap().number, 3);
     }
     #[test]
+    fn padding_policy_revision_reload_and_restart_preserve_configuration() {
+        use crate::policy::{DomainName, TextPadding};
+        let files = Files::new(); let (hub, store) = revision_hub(&files); let route = id("a");
+        let imported = hub.import_policy(&route, "admin", None).unwrap();
+        let source = "snapshot_max_age_ms=60000\n[readlog]\nsink='stdout'\n[domains.sample]\ntext_padding={ mode='fixed', bytes=80 }\n[[column]]\ntable='public.customers'\nname='email'\nblind='sample'\n";
+        let fp = hub.current_catalog_fingerprint(&route).unwrap();
+        let applied = hub.apply_policy(&route, "admin", source, imported.number, &fp, None).unwrap();
+        assert_ne!(applied.policy_sha256, imported.policy_sha256);
+        let domain = DomainName("sample".into());
+        assert_eq!(hub.policy_for(&route).unwrap().domains[&domain].text_padding, TextPadding::Fixed { bytes: 80 });
+        let changed = source.replace("mode='fixed', bytes=80", "mode='none'");
+        let next = hub.apply_policy(&route, "admin", &changed, applied.number, &fp, None).unwrap();
+        assert_ne!(next.policy_sha256, applied.policy_sha256);
+        assert_eq!(hub.policy_for(&route).unwrap().domains[&domain].text_padding, TextPadding::None {});
+        let invalid = source.replace("bytes=80", "bytes=255");
+        assert!(hub.apply_policy(&route, "admin", &invalid, next.number, &fp, None).is_err());
+        assert_eq!(hub.policy_for(&route).unwrap().domains[&domain].text_padding, TextPadding::None {});
+        let key = "same-key".to_owned();
+        assert_ne!(request_digest("admin", source, Some(next.number), &fp, &RevisionKind::Apply),
+            request_digest("admin", &changed, Some(next.number), &fp, &RevisionKind::Apply));
+        let rollback = hub.rollback_policy(&route, "admin", applied.number, next.number, Some(key)).unwrap();
+        assert!(rollback.number > next.number);
+        drop(hub);
+        let restarted = Hub::new(&[(route.clone(), files.a.clone())], None, Default::default()).unwrap();
+        restarted.set_store(store.clone()).unwrap();
+        restarted.set_revision_store(Arc::new(crate::policy::LocalRevisionStore::new(store))).unwrap();
+        restarted.register(test_route("a", customers(&[("email", 1)]))).unwrap();
+        assert_eq!(restarted.policy_for(&route).unwrap().domains[&domain].text_padding, TextPadding::Fixed { bytes: 80 });
+    }
+    #[test]
     fn service_ownership_ignores_files_once_and_restores_on_restart() {
         let files = Files::new(); let (hub, store) = revision_hub(&files); let route = id("a");
         hub.import_policy(&route, "admin", None).unwrap();
@@ -3160,6 +3190,7 @@ pub(crate) mod tests {
         let domain = crate::policy::DomainName("email".into());
         blind.columns.insert(customer_column("email"), Treatment::Blind { domain: domain.clone() });
         blind.domains.insert(domain, crate::policy::DomainSettings {
+            text_padding: Default::default(),
             tokenize: crate::policy::TokenizeSetting::Off, range: None,
         });
         h.apply(0, Ok(document(blind.clone())), Some("blind".into())).unwrap();

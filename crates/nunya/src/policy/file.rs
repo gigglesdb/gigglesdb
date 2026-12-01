@@ -103,6 +103,7 @@ fn parse_limits(raw: &mut RawLog, errors: &mut Vec<PolicyError>) -> (crate::poli
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDomain {
+    text_padding: Option<Value>,
     tokenize: Option<Value>,
     tokenize_limit_per_session: Option<Value>,
     tokenize_limit_per_principal: Option<Value>,
@@ -295,6 +296,7 @@ fn parse_domains(
                 "tokenize_limit_per_principal",
                 "tokenize_principal_window",
                 "range",
+                "text_padding",
             ],
             &context,
             errors,
@@ -399,7 +401,12 @@ fn parse_domains(
                 _ => None,
             }
         });
-        result.insert(DomainName(name), DomainSettings { tokenize, range });
+        let text_padding: super::TextPadding = field(raw.text_padding, &context,
+            "text_padding requires mode bucket, fixed or none and valid parameters", errors).unwrap_or_default();
+        if !text_padding.is_valid() {
+            error(errors, &context, "text_padding bucket minimum must be 32, 64, 128 or 256; fixed bytes must be in 1..=254");
+        }
+        result.insert(DomainName(name), DomainSettings { tokenize, range, text_padding });
     }
     result
 }
@@ -982,6 +989,31 @@ pub fn resolve(mut doc: PolicyDocument, service: &ServicePolicySettings) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn padding_config_serializes_defaults_and_rejects_invalid_fields() {
+        use crate::policy::{TextPadding, DomainName, DomainSettings};
+        let old: DomainSettings = serde_json::from_str(r#"{"tokenize":"Off","range":null}"#).unwrap();
+        assert_eq!(old.text_padding, TextPadding::default());
+        for (settings, expected) in [
+            ("{ mode='bucket' }", TextPadding::default()),
+            ("{ mode='bucket', minimum=128 }", TextPadding::Bucket { minimum: 128 }),
+            ("{ mode='fixed', bytes=254 }", TextPadding::Fixed { bytes: 254 }),
+            ("{ mode='none' }", TextPadding::None {}),
+        ] {
+            let text = format!("version=2\ndefault='tokenize'\n[domains.sample]\ntext_padding={settings}\n");
+            let parsed = super::parse_policy_document(&text).unwrap();
+            let settings = &parsed.policy.domains[&DomainName("sample".into())];
+            assert_eq!(settings.text_padding, expected);
+            assert_eq!(serde_json::from_slice::<DomainSettings>(&serde_json::to_vec(settings).unwrap()).unwrap(), *settings);
+        }
+        for invalid in ["{ mode='bucket', minimum=16 }", "{ mode='fixed', bytes=0 }",
+            "{ mode='fixed', bytes=255 }", "{ mode='fixed' }", "{ mode='none', bytes=32 }",
+            "{ mode='bucket', extra='hidden' }", "{ mode='other' }", "'none'"] {
+            let text = format!("version=2\ndefault='tokenize'\n[domains.sample]\ntext_padding={invalid}\n");
+            let errors = super::parse_policy_document(&text).unwrap_err();
+            assert!(!errors.iter().any(|e| e.message.contains("hidden")));
+        }
+    }
     use super::*;
     const EXAMPLE: &str = r#"
 [readlog]
