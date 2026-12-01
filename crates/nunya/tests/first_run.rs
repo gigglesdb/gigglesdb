@@ -251,6 +251,217 @@ fn cli_success(command: &mut Command) -> ServeResult<Output> {
     Ok(output)
 }
 
+fn cli_failure(command: &mut Command, diagnostic: &str) -> ServeResult<()> {
+    let output = command.output()?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains(diagnostic), "{error}");
+    if !diagnostic.starts_with("session context not found") {
+        assert!(!error.contains("session context not found"));
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_missing_context_is_actionable() -> ServeResult<()> {
+    let dir = TestDir::new()?;
+    cli_failure(
+        local_cli(&dir.0).args(["session", "revoke", "--context", "never-acquired"]),
+        "session context not found; check --context and NUNYA_HOME, or run nunya session acquire first",
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_explicit_root_key_diagnostics_and_generation() -> ServeResult<()> {
+    let (_catalog, endpoint) = CatalogServer::start().await?;
+    let dir = TestDir::new()?;
+    let config = dir.0.join("nunya.toml");
+    fs::write(
+        &config,
+        format!("root_key_file='configured.key'\n{MINIMAL_CONFIG}emulator_endpoint='{endpoint}'\n"),
+    )?;
+    let configured = dir.0.join("configured.key");
+    for command in [&["policy", "check"][..], &["serve"][..]] {
+        cli_failure(
+            nunya(&config, command).env("NUNYA_ROOT_KEY", "72".repeat(32)),
+            "root_key_file: configured file is missing; restore the existing root key, or for a new deployment run nunya key generate and save its output to the configured file",
+        )?;
+        assert!(!configured.exists());
+        assert!(!dir.0.join("state").exists());
+    }
+    fs::create_dir(&configured)?;
+    cli_failure(
+        &mut nunya(&config, &["policy", "check"]),
+        "root key: missing, unreadable or invalid credential",
+    )?;
+    fs::remove_dir(&configured)?;
+    fs::write(&configured, "invalid-private-key-marker")?;
+    let output = nunya(&config, &["policy", "check"]).output()?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(String::from_utf8(output.stderr)?.trim(), "root key: missing, unreadable or invalid credential");
+    assert_eq!(fs::read(&configured)?, b"invalid-private-key-marker");
+
+    let generated = cli_success(local_cli(&dir.0).args(["key", "generate"]))?;
+    assert!(generated.stderr.is_empty());
+    assert_eq!(generated.stdout.len(), 65);
+    assert_eq!(generated.stdout[64], b'\n');
+    assert!(generated.stdout[..64].iter().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)));
+    fs::write(&configured, generated.stdout)?;
+    let checked = cli_success(&mut nunya(&config, &["policy", "check"]))?;
+    assert_eq!(checked.stdout, b"policy OK\n");
+    assert!(checked.stderr.is_empty());
+    assert!(!dir.0.join("state").exists());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_revocation_and_notice_streams() -> ServeResult<()> {
+    use nunya::cli::session::HelperStore;
+
+    let (_catalog, endpoint) = CatalogServer::start().await?;
+    let dir = TestDir::new()?;
+    let config = dir.0.join("nunya.toml");
+    let ports = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (management, admin, native) = (
+        ports[0].local_addr()?, ports[1].local_addr()?, ports[2].local_addr()?,
+    );
+    fs::write(&config, format!(
+        "admin_listen='{admin}'\n[management]\nlisten='{management}'\n{MINIMAL_CONFIG}listen='{native}'\nemulator_endpoint='{endpoint}'\n"
+    ))?;
+    drop(ports);
+    let mut server = Server::start(&config)?;
+    ready(&mut server, native).await?;
+    let secret_path = dir.0.join("state/operator.secret");
+    let operator_secret = fs::read_to_string(&secret_path)?;
+    let operator = operator_client(management, operator_secret.trim())?;
+
+    let created = cli_success(local_cli(&dir.0).args([
+        "principal", "create", "cli-agent", "--kind", "agent", "--generate-secret",
+    ]))?;
+    let data = String::from_utf8(created.stdout)?;
+    let lines: Vec<_> = data.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].len(), 32);
+    assert_eq!(lines[1].len(), 64);
+    assert_eq!(String::from_utf8(created.stderr)?.trim(), "Save this secret now; it cannot be shown again.");
+    let agent_secret = lines[1].to_owned();
+    let credential = cli_success(local_cli(&dir.0).args([
+        "principal", "credential", "add", "cli-agent", "--generate-secret",
+    ]))?;
+    assert_eq!(String::from_utf8(credential.stdout)?.lines().count(), 2);
+    assert_eq!(String::from_utf8(credential.stderr)?.trim(), "Save this secret now; it cannot be shown again.");
+
+    cli_success(local_cli(&dir.0).args([
+        "principal", "grant", "operator", "--route", "data=read-only",
+    ]))?;
+    let acquire = cli_success(local_cli(&dir.0).args([
+        "session", "acquire", "--context", "to-revoke", "--route", "data",
+    ]))?;
+    assert!(acquire.stderr.is_empty());
+    let store = HelperStore::at(dir.0.join("helper"));
+    let context = store.get("to-revoke")?;
+    let helper = |verb| {
+        let mut command = local_cli(&dir.0);
+        command.args(["session", verb, "--context", "to-revoke", "--principal-secret-file"])
+            .arg(&secret_path);
+        command
+    };
+    let renewed = cli_success(helper("renew").arg("--rotate"))?;
+    assert!(!String::from_utf8(renewed.stdout)?.contains("previous secret"));
+    assert_eq!(String::from_utf8(renewed.stderr)?.trim(), "The previous secret keeps working until the session expires.");
+    for format in ["sh", "powershell"] {
+        let env = cli_success(helper("env").args(["--format", format]))?;
+        assert!(env.stderr.is_empty());
+        let data = String::from_utf8(env.stdout)?;
+        let prefix = if format == "sh" { "export NUNYA_SPANNER_" } else { "$env:NUNYA_SPANNER_" };
+        assert_eq!(data.lines().count(), 3);
+        assert!(data.lines().all(|line| line.starts_with(prefix)));
+    }
+    let shown = cli_success(&mut helper("show"))?;
+    assert!(shown.stderr.is_empty());
+    let shown = String::from_utf8(shown.stdout)?;
+    let connect = shown.lines().find_map(|line| line.strip_prefix("connect: ")).unwrap();
+    let _: serde_json::Value = serde_json::from_str(connect)?;
+
+    let wrong_secret = dir.0.join("wrong.secret");
+    fs::write(&wrong_secret, "wrong-private-secret")?;
+    cli_failure(
+        local_cli(&dir.0).args(["session", "revoke", "--context", "to-revoke", "--principal-secret-file"])
+            .arg(&wrong_secret),
+        "management API 401:",
+    )?;
+    assert!(store.get("to-revoke").is_ok());
+
+    let mut foreign = context.clone();
+    foreign.principal = Some("cli-agent".into());
+    store.put(&foreign)?;
+    let forbidden = local_cli(&dir.0).env("NUNYA_PRINCIPAL_SECRET", &agent_secret)
+        .args(["session", "revoke", "--context", "to-revoke"]).output()?;
+    assert_eq!(forbidden.status.code(), Some(1));
+    assert!(forbidden.stdout.is_empty());
+    // The real API conceals a foreign session with 404, rather than disclosing ownership.
+    assert!(String::from_utf8(forbidden.stderr)?.contains("management API 404:"));
+    assert!(store.get("to-revoke").is_ok());
+    store.put(&context)?;
+
+    let mut unknown = context.clone();
+    unknown.session_id = "ff".repeat(16);
+    store.put(&unknown)?;
+    cli_failure(&mut helper("revoke"), "management API 404:")?;
+    assert!(store.get("to-revoke").is_ok());
+    store.put(&context)?;
+
+    // A management service or gateway can refuse the operation with 403.
+    // Preserve that response instead of treating it as a missing local context.
+    let refusal = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut refused_context = context.clone();
+    refused_context.server = format!("http://{}", refusal.local_addr()?);
+    store.put(&refused_context)?;
+    let refusal = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = refusal.accept().await.unwrap();
+        let mut bytes = [0; 4096];
+        let _ = socket.read(&mut bytes).await.unwrap();
+        let body = r#"{"error":"forbidden"}"#;
+        socket.write_all(format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+        ).as_bytes()).await.unwrap();
+    });
+    cli_failure(&mut helper("revoke"), "management API 403: forbidden")?;
+    refusal.await?;
+    assert!(store.get("to-revoke").is_ok());
+    store.put(&context)?;
+
+    operator.revoke(&context.session_id).await?;
+    let revoked = cli_success(&mut helper("revoke"))?;
+    assert_eq!(revoked.stdout, b"session revoked\n");
+    assert!(revoked.stderr.is_empty());
+    assert!(store.get("to-revoke").is_err());
+    cli_failure(&mut helper("revoke"), "session context not found; check --context")?;
+
+    cli_success(local_cli(&dir.0).args([
+        "session", "acquire", "--context", "to-revoke", "--route", "data",
+    ]))?;
+    let current = store.get("to-revoke")?;
+    let revoked = cli_success(&mut helper("revoke"))?;
+    assert_eq!(revoked.stdout, b"session revoked\n");
+    assert!(revoked.stderr.is_empty());
+    assert_eq!(operator.session(&current.session_id).await?.state, nunya::state::model::SessionState::Revoked);
+
+    cli_success(local_cli(&dir.0).args([
+        "session", "acquire", "--context", "to-revoke", "--route", "data",
+    ]))?;
+    let _ = server.finish()?;
+    cli_failure(&mut helper("revoke"), "management transport unavailable")?;
+    assert!(store.get("to-revoke").is_ok());
+    Ok(())
+}
+
 async fn ready(server: &mut Server, native: SocketAddr) -> ServeResult<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {

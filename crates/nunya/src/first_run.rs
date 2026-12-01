@@ -52,11 +52,13 @@ fn resolve_root_key(
     create: bool,
 ) -> Result<Zeroizing<[u8; 32]>, String> {
     if let Some(path) = &config.root_key_file {
-        return fs::read(path)
-            .ok()
-            .map(Zeroizing::new)
-            .and_then(|bytes| key(&bytes))
-            .ok_or_else(|| ROOT_ERROR.into());
+        return match fs::read(path) {
+            Ok(bytes) => key(&Zeroizing::new(bytes)).ok_or_else(|| ROOT_ERROR.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(
+                "root_key_file: configured file is missing; restore the existing root key, or for a new deployment run nunya key generate and save its output to the configured file".into(),
+            ),
+            Err(_) => Err(ROOT_ERROR.into()),
+        };
     }
     match env {
         Ok(value) => return key(value.as_bytes()).ok_or_else(|| ROOT_ERROR.into()),
@@ -318,10 +320,10 @@ mod tests {
         assert_eq!(*resolve_root_key(&config, env(), true).unwrap(), [0x12; 32]);
         let path = dir.0.join("explicit.key");
         config.root_key_file = Some(path.clone());
-        assert_eq!(
-            resolve_root_key(&config, env(), true).unwrap_err(),
-            ROOT_ERROR,
-        );
+        assert!(resolve_root_key(&config, env(), true)
+            .unwrap_err()
+            .contains("for a new deployment run nunya key generate"));
+        assert!(!path.exists());
         fs::write(&path, [0x78; 32]).unwrap();
         assert_eq!(
             *resolve_root_key(&config, env(), true).unwrap(),

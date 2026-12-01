@@ -78,7 +78,7 @@ impl fmt::Display for HelperError {
             }
             Self::Store => "session helper store unavailable or insecure",
             Self::Version => "unsupported session helper version",
-            Self::Missing => "session context not found",
+            Self::Missing => "session context not found; check --context and NUNYA_HOME, or run nunya session acquire first",
             Self::Conflict => "session context already exists or belongs to another connection",
             Self::ServerMissing => "server URL missing: pass --server, set NUNYA_SERVER, or run next to nunya.toml (--config / NUNYA_CONFIG)",
             Self::ServerInvalid => "invalid --server URL",
@@ -873,7 +873,7 @@ pub async fn rotate(
     updated.refresh(&view);
     store.put(&updated)?;
     *ctx = updated;
-    println!("The previous secret keeps working until the session expires.");
+    eprintln!("The previous secret keeps working until the session expires.");
     Ok(())
 }
 /// Connection environment values, including protected session credentials.
