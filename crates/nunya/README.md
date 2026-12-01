@@ -252,3 +252,5 @@ address or set `SPANNER_EMULATOR_HOST` to `host:port` before running `nunya serv
 An explicit endpoint wins. The emulator uses plaintext without Google credentials.
 The database still needs the full resource path above. Agent listeners default to
 plaintext when they all bind to loopback and `[tls]` is absent.
+
+GoogleSQL IN UNNEST(@values) and IN UNNEST([@a, @b]), including NOT IN, use element-wise token equality for blind columns; plaintext, mixed-domain tokens, masked inputs, and UNNEST of columns or subqueries remain refused. PostgreSQL/PGAdapter IN lists are supported; blind = ANY(array_parameter) remains refused because its wire codec does not decode token arrays.

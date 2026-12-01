@@ -33,6 +33,8 @@ pub struct Span {
 pub enum ValueSource {
     /// One-based client parameter index.
     Param(u32), // $n, 1-based
+    /// An array parameter whose elements are scalar token counterparts.
+    ArrayParam(u32),
     /// Agent-supplied literal, with its source span and unquoted text.
     Literal {
         /// Span.

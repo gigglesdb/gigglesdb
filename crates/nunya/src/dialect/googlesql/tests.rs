@@ -867,3 +867,43 @@ fn case_with_blind_branch_is_still_an_operation_refusal() {
     let sql = "SELECT CASE WHEN Id > 0 THEN Email ELSE 'x' END FROM Customers";
     assert_eq!(check_sql(sql).unwrap_err().code, NyCode::BlindOperation);
 }
+
+#[test]
+fn unnest_membership_matches_scalar_tokens() {
+    let (snapshot, policy) = fixture();
+    for predicate in ["Id IN UNNEST([1, 2])", "Id NOT IN UNNEST(@values)"] {
+        let (stmt, _) = lower_gsql(&format!("SELECT Id FROM Customers WHERE {predicate}"), &snapshot, &policy).unwrap();
+        crate::ir::check::check(&stmt, &policy, &snapshot).unwrap();
+    }
+    for op in ["IN", "NOT IN"] {
+        for rhs in ["UNNEST(@values)", "UNNEST([@a, @b])", "(@a, @b)"] {
+            let (stmt, _) = lower_gsql(&format!("SELECT Id FROM Customers WHERE Email {op} {rhs}"), &snapshot, &policy).unwrap();
+            let plan = crate::ir::check::check(&stmt, &policy, &snapshot).unwrap();
+            let array = rhs == "UNNEST(@values)";
+            assert_eq!(plan.inputs.len(), if array { 1 } else { 2 });
+            assert!(plan.inputs.iter().all(|input| matches!(input, InputRewrite::DecryptParam { domain, ty, .. }
+                if domain.0 == "email" && *ty == if array { ColumnType::Array(Box::new(ColumnType::Text)) } else { ColumnType::Text })));
+        }
+        for (column, rhs, code) in [
+            ("Email", "UNNEST(['plain'])", NyCode::TokenNotValid),
+            ("Email", "UNNEST([@a, 'plain'])", NyCode::TokenNotValid),
+            ("Email", "UNNEST([Phone])", NyCode::TokenOutsideDomain),
+            ("Country", "UNNEST(@values)", NyCode::MaskedExpression),
+        ] {
+            let (stmt, _) = lower_gsql(&format!("SELECT Id FROM Customers WHERE {column} {op} {rhs}"), &snapshot, &policy).unwrap();
+            assert_eq!(crate::ir::check::check(&stmt, &policy, &snapshot).unwrap_err().code, code);
+        }
+    }
+    for sql in [
+        "SELECT Id FROM Customers WHERE Id IN UNNEST(Email)",
+        "SELECT Id FROM Customers WHERE Id IN UNNEST((SELECT Id FROM Customers))",
+    ] { assert!(lower_gsql(sql, &snapshot, &policy).is_err(), "{sql}"); }
+    for sql in [
+        "SELECT @values FROM Customers WHERE Email IN UNNEST(@values)",
+        "SELECT Id FROM Customers WHERE Email IN UNNEST(@values) AND Phone IN UNNEST(@values)",
+        "SELECT Id FROM Customers WHERE Email IN UNNEST(@values) AND Email = @values",
+    ] {
+        let (stmt, _) = lower_gsql(sql, &snapshot, &policy).unwrap();
+        assert!(crate::ir::check::check(&stmt, &policy, &snapshot).is_err(), "{sql}");
+    }
+}

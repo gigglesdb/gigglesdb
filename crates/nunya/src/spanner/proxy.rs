@@ -1054,6 +1054,15 @@ impl NunyaSpanner {
         value: &Value,
         decode: bool,
     ) -> Result<Value, Status> {
+        if let ColumnType::Array(element) = ty {
+            let Some(prost_types::value::Kind::ListValue(list)) = &value.kind else {
+                return Err(invalid());
+            };
+            let values = list.values.iter()
+                .map(|value| self.convert(who, policy, domain, element, value, decode))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(Value { kind: Some(prost_types::value::Kind::ListValue(ListValue { values })) });
+        }
         // Spanner has one STRING wire representation for all textual column types.
         let wire_ty = if ty.is_textual() { &ColumnType::Text } else { ty };
         let value = values::from_proto(wire_ty, value).map_err(status)?;
@@ -1317,7 +1326,8 @@ impl NunyaSpanner {
             ValueSource::Literal { text, .. } => Value {
                 kind: Some(prost_types::value::Kind::StringValue(text.clone())),
             },
-            ValueSource::JsonLeaf(_)
+            ValueSource::ArrayParam(_)
+            | ValueSource::JsonLeaf(_)
             | ValueSource::Column { .. }
             | ValueSource::NonTokenText
             | ValueSource::Null
@@ -3759,6 +3769,38 @@ mod tests {
                 .fields["v"],
             text("private@example.com")
         );
+    }
+    #[tokio::test]
+    async fn unnest_array_tokens_decrypt_each_element_before_forwarding() {
+        let f = Fixture::new().await;
+        for op in ["IN", "NOT IN"] {
+            let mut req = f.query(&format!("SELECT email FROM customers WHERE email {op} UNNEST(@values)")).await;
+            req.params = Some(prost_types::Struct { fields: [("values".into(), Value {
+                kind: Some(prost_types::value::Kind::ListValue(ListValue { values: vec![f.token(), f.token()] }))
+            })].into() });
+            f.svc.execute_sql(f.request(req, "alice")).await.unwrap();
+            let seen = f.fake.seen.lock().unwrap();
+            let Some(prost_types::value::Kind::ListValue(values)) = &seen.last().unwrap().params.as_ref().unwrap().fields["values"].kind else { panic!("array"); };
+            assert_eq!(values.values, vec![text("private@example.com"); 2]);
+        }
+    }
+    #[tokio::test]
+    async fn unnest_array_rejects_plaintext_wrong_domain_and_non_arrays() {
+        let f = Fixture::new().await;
+        let auth = f.svc.authenticate(&f.request((), "alice")).unwrap();
+        let policy = f.svc.ctx.policy.read().unwrap().clone();
+        let wrong = f.svc.convert(&auth, &policy, &DomainName("other".into()), &ColumnType::Text, &text("secret"), false).unwrap();
+        for bad in [text("plain"), wrong] {
+            let mut req = f.query("SELECT email FROM customers WHERE email IN UNNEST(@values)").await;
+            req.params = Some(prost_types::Struct { fields: [("values".into(), Value {
+                kind: Some(prost_types::value::Kind::ListValue(ListValue { values: vec![f.token(), bad] }))
+            })].into() });
+            assert!(f.svc.execute_sql(f.request(req, "alice")).await.is_err());
+        }
+        let mut req = f.query("SELECT email FROM customers WHERE email IN UNNEST(@values)").await;
+        req.params = Some(prost_types::Struct { fields: [("values".into(), f.token())].into() });
+        assert!(f.svc.execute_sql(f.request(req, "alice")).await.is_err());
+        assert!(f.fake.seen.lock().unwrap().is_empty());
     }
     #[tokio::test]
     async fn like_is_refused_before_upstream() {

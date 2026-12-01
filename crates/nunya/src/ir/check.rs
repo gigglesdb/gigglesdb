@@ -28,6 +28,7 @@ fn source(value: &ValueSource, snapshot: &Snapshot) -> Result<(), Refusal> {
             ..
         }
         | ValueSource::Param(_)
+        | ValueSource::ArrayParam(_)
         | ValueSource::Literal { .. }
         | ValueSource::NonTokenText
         | ValueSource::Null
@@ -48,6 +49,11 @@ fn blind(
             index: *index,
             domain: domain.clone(),
             ty,
+        }),
+        ValueSource::ArrayParam(index) => inputs.push(InputRewrite::DecryptParam {
+            index: *index,
+            domain: domain.clone(),
+            ty: ColumnType::Array(Box::new(ty)),
         }),
         ValueSource::Literal { span, .. } => inputs.push(InputRewrite::DecryptLiteral {
             span: span.clone(),
@@ -583,7 +589,8 @@ pub fn check(
             }
             match arg {
                 ValueSource::Param(_) | ValueSource::Literal { .. } => {}
-                ValueSource::JsonLeaf(_)
+                ValueSource::ArrayParam(_)
+                | ValueSource::JsonLeaf(_)
                 | ValueSource::Column { .. }
                 | ValueSource::NonTokenText
                 | ValueSource::Null
@@ -712,6 +719,7 @@ pub fn check(
                     }
                     | ValueSource::Computed(Label::Plain)
                     | ValueSource::Generated => {}
+                    ValueSource::ArrayParam(_) => return Err(refusal(NyCode::NotAnalysable)),
                     ValueSource::JsonLeaf(_) => return Err(refusal(NyCode::MaskedExpression)),
                     ValueSource::Column { label, .. } | ValueSource::Computed(label) => {
                         let code = if write.label == Label::Masked {

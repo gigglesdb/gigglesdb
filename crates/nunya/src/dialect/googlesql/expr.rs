@@ -176,6 +176,40 @@ impl State<'_> {
         }
         Ok(combine(args, plain))
     }
+    /// Membership uses scalar equality for each token counterpart.
+    fn membership(
+        &mut self,
+        expr: &a::Expr,
+        list: &[a::Expr],
+        array_param: bool,
+        scope: &Scope,
+        context: &Context,
+    ) -> Result<Expr> {
+        let mut es = vec![self.expression(expr, scope, context)?];
+        if list.is_empty() {
+            self.record(&es[0], UseKind::Comparison, context);
+        }
+        for value in list {
+            let mut e = self.expression(value, scope, context)?;
+            if array_param && let ValueSource::Param(index) = e.value {
+                e.value = ValueSource::ArrayParam(index);
+            }
+            if es[0].bare
+                && !matches!(es[0].value, ValueSource::JsonLeaf(_))
+                && matches!(es[0].label, Label::Blind(_))
+            {
+                self.record(&es[0], UseKind::Equality { other: e.value.clone() }, context);
+                if matches!(e.value, ValueSource::Param(_) | ValueSource::ArrayParam(_)) {
+                    e.params.clear();
+                }
+            } else {
+                self.record(&es[0], UseKind::Comparison, context);
+            }
+            self.record(&e, UseKind::Comparison, context);
+            es.push(e);
+        }
+        Ok(combine(es, true))
+    }
     /// Lower only explicitly supported expression forms.
     pub(super) fn expression(&mut self, n: &a::Expr, scope: &Scope, c: &Context) -> Result<Expr> {
         use a::Expr as X;
@@ -390,37 +424,16 @@ impl State<'_> {
                 ];
                 self.call(es, "between", UseKind::Comparison, c, true)
             }
-            X::InList {
-                expr,
-                list,
-                negated,
-            } => {
-                let mut es = vec![self.expression(expr, scope, c)?];
-                for v in list {
-                    es.push(self.expression(v, scope, c)?)
-                }
-                for i in 1..es.len() {
-                    if !negated
-                        && es[0].bare
-                        && !matches!(es[0].value, ValueSource::JsonLeaf(_))
-                        && matches!(es[0].label, Label::Blind(_))
-                        && matches!(es[i].value, ValueSource::Param(_))
-                    {
-                        self.record(
-                            &es[0],
-                            UseKind::Equality {
-                                other: es[i].value.clone(),
-                            },
-                            c,
-                        );
-                        es[i].params.clear()
-                    } else {
-                        self.record(&es[0], UseKind::Comparison, c)
-                    }
-                    self.record(&es[i], UseKind::Comparison, c)
-                }
-                Ok(combine(es, true))
+            X::InList { expr, list, .. } => {
+                self.membership(expr, list, false, scope, c)
             }
+            X::InUnnest { expr, array_expr, .. } => match array_expr.as_ref() {
+                X::Array(array) => self.membership(expr, &array.elem, false, scope, c),
+                X::Value(a::Value::Placeholder(_)) => {
+                    self.membership(expr, std::slice::from_ref(array_expr.as_ref()), true, scope, c)
+                }
+                _ => Err(refuse()),
+            },
             X::Cast {
                 kind,
                 expr,
