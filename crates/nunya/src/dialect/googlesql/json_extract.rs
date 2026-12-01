@@ -20,6 +20,8 @@ pub(super) struct Extract {
     keep_empty: bool,
 }
 impl Extract {
+    pub(super) fn is_plain(&self) -> bool { self.treatment == Extraction::Plain }
+
     pub(super) fn check_clause_aliases(&self, outputs: &[Output]) -> Result<()> {
         // A SELECT alias can shadow the input name in a grouping or sort key.
         // Reuse the input binding only when an unqualified alias denotes the
@@ -237,7 +239,10 @@ impl State<'_> {
             return Err(denied());
         }
         let source = output.ir.source.ok_or_else(denied)?;
-        let filter = self.policy.json_filter(&source).ok_or_else(denied)?;
+        let filter = self.policy.json_filter(&source);
+        if filter.is_none()
+            && (output.ir.label != Label::Plain || !matches!(self.policy.treatment(&source), Some(Treatment::Show)))
+        { return Err(denied()); }
         let start = offset(self.sql, f.name.0[0].span.start)?;
         let mut i = offset(self.sql, f.name.0[0].span.end)?;
         let b = self.sql.as_bytes();
@@ -309,7 +314,7 @@ impl State<'_> {
             source,
             column_prefix: ids.first().ok_or_else(denied)?.value.to_lowercase(),
             qualified: ids.len() > 1,
-            treatment: extract::classify(&steps, filter)?,
+            treatment: filter.map_or(Ok(Extraction::Plain), |filter| extract::classify(&steps, filter))?,
             path: steps,
             text: f.name.0[0].value.eq_ignore_ascii_case("json_value"),
             array: f.name.0[0].value.eq_ignore_ascii_case("json_query_array"),
@@ -370,11 +375,12 @@ impl State<'_> {
     /// Guard a declared leaf and retain its Blind domain for equality.
     pub(super) fn json_predicate(&mut self, e: Extract) -> Result<expr::Expr> {
         use crate::policy::{JsonLeafType, JsonPathTreatment, JsonTokenType};
-        if !e.text || self.depth != 1 {
+        if self.depth != 1 || (!e.text && !e.is_plain()) {
             return Err(denied());
         }
         let mut out = expr::Expr::plain();
-        out.ty = Some(ColumnType::Text);
+        out.ty = Some(if e.array { ColumnType::Array(Box::new(ColumnType::Json)) }
+            else if e.text { ColumnType::Text } else { ColumnType::Json });
         let kind = match &e.treatment {
             Extraction::Plain => {
                 if !e.guards.is_empty() {
@@ -541,6 +547,60 @@ mod tests {
         let (mut snapshot, policy) = fixture(JsonMode::Show);
         snapshot.user_routines = vec!["json_query_array".into()];
         assert!(lower_gsql("SELECT JSON_QUERY_ARRAY(doc, '$') FROM docs", &snapshot, &policy).is_err());
+    }
+    #[test]
+    fn shown_json_without_path_rules_allows_extraction_and_grouping() {
+        let (snapshot, mut policy) = fixture(JsonMode::Show);
+        let column = policy.json_filters.keys().next().unwrap().clone();
+        policy.json_filters.clear();
+        policy.columns.insert(column.clone(), Treatment::Show);
+        for sql in [
+            "SELECT JSON_VALUE(doc, '$.a') FROM docs",
+            "SELECT JSON_QUERY(doc, '$.a') FROM docs",
+            "SELECT JSON_QUERY_ARRAY(doc, '$.a') FROM docs",
+            "SELECT TO_JSON_STRING(JSON_QUERY(doc, '$.a')) FROM docs",
+            "SELECT ARRAY_LENGTH(JSON_QUERY_ARRAY(doc, '$.a')) FROM docs",
+            "SELECT JSON_VALUE(doc, '$.a'), COUNT(*) FROM docs GROUP BY JSON_VALUE(doc, '$.a') ORDER BY JSON_VALUE(doc, '$.a')",
+            "SELECT JSON_VALUE(doc, '$.a') AS leaf FROM docs GROUP BY 1 ORDER BY leaf",
+            "SELECT DISTINCT JSON_VALUE(doc, '$.a') FROM docs",
+            "SELECT JSON_QUERY(doc, '$.a') FROM docs WHERE JSON_QUERY(doc, '$.a') IS NULL",
+        ] {
+            let (stmt, _) = lower_gsql(sql, &snapshot, &policy).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            let checked = crate::ir::check::check(&stmt, &policy, &snapshot).unwrap();
+            assert!(checked.outputs.iter().all(|output| *output == OutputRewrite::Pass));
+            assert!(checked.inputs.is_empty());
+        }
+        for sql in [
+            "SELECT email AS doc FROM docs GROUP BY JSON_VALUE(doc, '$.a')",
+            "SELECT email AS doc FROM docs ORDER BY JSON_VALUE(doc, '$.a')",
+            "SELECT email AS doc FROM docs GROUP BY ARRAY_LENGTH(JSON_QUERY_ARRAY(doc, '$.a'))",
+            "SELECT email AS doc FROM docs ORDER BY ARRAY_LENGTH(JSON_QUERY_ARRAY(doc, '$.a'))",
+            "SELECT email AS doc FROM docs HAVING LENGTH(JSON_VALUE(doc, '$.a')) > 0",
+        ] { assert!(lower_gsql(sql, &snapshot, &policy).is_err(), "{sql}"); }
+        for treatment in [Treatment::Masked { placeholder: None }, Treatment::Blind { domain: DomainName("private".into()) }] {
+            policy.columns.insert(column.clone(), treatment);
+            for function in ["JSON_VALUE", "JSON_QUERY", "JSON_QUERY_ARRAY"] {
+                for suffix in ["", " GROUP BY 1", " ORDER BY 1"] {
+                    let sql = format!("SELECT {function}(doc, '$.a') FROM docs{suffix}");
+                    assert_eq!(lower_gsql(&sql, &snapshot, &policy).unwrap_err().code, NyCode::MaskedExpression, "{sql}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn column_show_does_not_bypass_protected_path_rules() {
+        let (snapshot, mut policy) = fixture(JsonMode::Show);
+        let column = policy.json_filters.keys().next().unwrap().clone();
+        policy.columns.insert(column, Treatment::Show);
+        for path in ["secret", "hidden"] {
+            let sql = format!("SELECT JSON_VALUE(doc, '$.{path}') FROM docs GROUP BY 1 ORDER BY 1");
+            assert_eq!(lower_gsql(&sql, &snapshot, &policy).unwrap_err().code, NyCode::MaskedExpression);
+        }
+        let sql = "SELECT JSON_VALUE(doc, '$.shown') FROM docs GROUP BY JSON_VALUE(doc, '$.shown') ORDER BY 1";
+        let (stmt, _) = lower_gsql(sql, &snapshot, &policy).unwrap();
+        let checked = crate::ir::check::check(&stmt, &policy, &snapshot).unwrap();
+        assert_eq!(checked.outputs, [OutputRewrite::Pass]);
+        assert!(checked.inputs.iter().any(|input| matches!(input, InputRewrite::ReplaceSpan { text, .. } if text.contains("JSON_TYPE"))));
     }
     #[test]
     fn then_return_of_json_filtered_column_is_refused() {

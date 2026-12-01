@@ -233,7 +233,7 @@ impl State<'_> {
     pub(super) fn expression(&mut self, n: &a::Expr, scope: &Scope, c: &Context) -> Result<Expr> {
         use a::Expr as X;
         if let Some(extract) = self.json_extraction(n, scope)? {
-            if !matches!(c, Context::Where | Context::JoinOn) { return Err(refuse()); }
+            if !matches!(c, Context::Where | Context::JoinOn) && !(extract.is_plain() && *c == Context::SelectList) { return Err(refuse()); }
             return self.json_predicate(extract);
         }
         match n {
