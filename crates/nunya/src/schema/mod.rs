@@ -237,6 +237,10 @@ pub struct SpannerIndex {
     pub key_columns: Vec<String>,
     /// Whether NULL keys are excluded.
     pub null_filtered: bool,
+    /// Trusted catalog proves IS_UNIQUE, READ_WRITE and not Spanner-managed.
+    /// Legacy snapshots cannot grant protected native index equality.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enforced_unique: bool,
 }
 /// Snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -540,7 +544,7 @@ mod tests {
         let mut snapshot = Snapshot::new(vec![table], vec![], vec!["".into()], 0);
         snapshot.spanner_indexes.push(SpannerIndex {
             schema: "".into(), table: "items".into(), name: "by_b".into(),
-            index_type: "INDEX".into(), key_columns: vec!["b".into(), "a".into()], null_filtered: true,
+            index_type: "INDEX".into(), key_columns: vec!["b".into(), "a".into()], null_filtered: true, enforced_unique: false,
         });
         assert_eq!(snapshot.spanner_index_keys(&snapshot.relations[0], "by_b").unwrap(), ["b", "a", "c"]);
         // Catalogs that already include the implicit suffix must not duplicate it.
@@ -558,7 +562,7 @@ mod tests {
         let restored: Snapshot = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(restored, base);
         let mut extended = base.clone();
-        extended.spanner_indexes = vec![SpannerIndex { schema: "public".into(), table: "items".into(), name: "by_id".into(), index_type: "INDEX".into(), key_columns: vec!["id".into()], null_filtered: false }];
+        extended.spanner_indexes = vec![SpannerIndex { schema: "public".into(), table: "items".into(), name: "by_id".into(), index_type: "INDEX".into(), key_columns: vec!["id".into()], null_filtered: false, enforced_unique: false }];
         extended.spanner_pg = true;
         assert_eq!(extended.clone().with_constraints(vec![]).fingerprint, base.fingerprint);
         assert_eq!(catalog_fingerprint(&extended), catalog_fingerprint(&base));

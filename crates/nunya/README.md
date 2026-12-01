@@ -283,8 +283,20 @@ Plain index equality, prefixes, ranges and all-keys reads pass through unchanged
 Spanner still enforces its index coverage and normal Read key/column requirements.
 Blind and masked output columns still use normal tokenization and masking,
 including the default mask for unlisted columns in Tokenize policies.
-Protected index keys refuse with NY004 even for full-key token equality; this
-implementation does not decrypt protected index keys. Unknown, ambiguous,
+Protected native index equality has one narrow exception: one exact declared
+key of an ordinary, unmanaged `INDEX` whose trusted catalog proves `IS_UNIQUE`
+and `INDEX_STATE = READ_WRITE`. Declared components must be non-generated scalar
+text, with at least one blind component supplied as a valid token in that column's
+domain and current access context; other components and missing implicit PK
+suffixes must be Show. No effective key may have JSON path filtering. Nullable
+columns are supported with non-NULL values, including `UNIQUE NULL_FILTERED`
+indexes; every NULL component is conservatively refused. The supplied key must
+contain exactly the declared columns, in catalog order, without an implicit PK
+suffix. Multiple keys, prefixes, ranges, all-keys and unsupported shapes refuse
+NY004 whenever any effective key is protected. This guarantees at most one row;
+`limit = 1` never substitutes for uniqueness. Input decryption, token permissions
+and output conversion use the existing pipeline. SQL `FORCE_INDEX` rules stay
+unchanged. Unknown, ambiguous,
 search, vector and other non-ordinary indexes also refuse before forwarding.
 Admission, session ownership, transactions, partition/data-boost refusals and
 result-release fences use the existing read path. Audit labels remain
@@ -294,8 +306,10 @@ acceptance from this crate with Docker, Go, Bash, Python and curl available:
 
 ```bash
 NUNYA_D2_WORK=/your/task/output NUNYA_D2_CONTAINER=your-unique-name \
-NUNYA_D2_NUNYA=/path/to/nunya bash harness/spanner/d2.sh index
+NUNYA_D2_NUNYA=/path/to/nunya bash harness/spanner/d2.sh index index-equality
 ```
+
+See [the equality reproduction notes](harness/spanner/INDEX-EQUALITY.md) for exact SDK/emulator coverage and limits.
 
 Outputs live under that work folder and the harness deletes its own emulator on exit.
 

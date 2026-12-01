@@ -34,7 +34,7 @@ const STREAMS: &str = "SELECT CHANGE_STREAM_NAME,TABLE_SCHEMA,TABLE_NAME FROM IN
 const UNIQUE_INDEXES: &str = "SELECT ic.TABLE_SCHEMA,ic.TABLE_NAME,ic.INDEX_NAME,ic.COLUMN_NAME,ic.ORDINAL_POSITION,i.IS_NULL_FILTERED FROM INFORMATION_SCHEMA.INDEX_COLUMNS ic JOIN INFORMATION_SCHEMA.INDEXES i ON i.TABLE_SCHEMA=ic.TABLE_SCHEMA AND i.TABLE_NAME=ic.TABLE_NAME AND i.INDEX_NAME=ic.INDEX_NAME WHERE i.IS_UNIQUE AND i.INDEX_TYPE<>'PRIMARY_KEY' AND ic.ORDINAL_POSITION IS NOT NULL AND ic.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
 // All access paths, independently of unique constraint coverage. A LEFT JOIN
 // keeps an index with unknown key metadata present so FORCE_INDEX fails closed.
-const INDEXES: &str = "SELECT i.TABLE_SCHEMA,i.TABLE_NAME,i.INDEX_NAME,i.INDEX_TYPE,i.IS_NULL_FILTERED,ic.COLUMN_NAME,ic.ORDINAL_POSITION FROM INFORMATION_SCHEMA.INDEXES i LEFT JOIN INFORMATION_SCHEMA.INDEX_COLUMNS ic ON i.TABLE_SCHEMA=ic.TABLE_SCHEMA AND i.TABLE_NAME=ic.TABLE_NAME AND i.INDEX_NAME=ic.INDEX_NAME AND ic.ORDINAL_POSITION IS NOT NULL WHERE i.INDEX_TYPE<>'PRIMARY_KEY' AND i.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
+const INDEXES: &str = "SELECT i.TABLE_SCHEMA,i.TABLE_NAME,i.INDEX_NAME,i.INDEX_TYPE,i.IS_NULL_FILTERED,ic.COLUMN_NAME,ic.ORDINAL_POSITION,i.IS_UNIQUE,i.INDEX_STATE,i.SPANNER_IS_MANAGED FROM INFORMATION_SCHEMA.INDEXES i LEFT JOIN INFORMATION_SCHEMA.INDEX_COLUMNS ic ON i.TABLE_SCHEMA=ic.TABLE_SCHEMA AND i.TABLE_NAME=ic.TABLE_NAME AND i.INDEX_NAME=ic.INDEX_NAME AND ic.ORDINAL_POSITION IS NOT NULL WHERE i.INDEX_TYPE<>'PRIMARY_KEY' AND i.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
 const CONSTRAINTS: &str = "SELECT tc.TABLE_SCHEMA,tc.TABLE_NAME,tc.CONSTRAINT_SCHEMA,tc.CONSTRAINT_NAME,tc.CONSTRAINT_TYPE,cc.CHECK_CLAUSE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc LEFT JOIN INFORMATION_SCHEMA.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
 const KEY_COLUMNS: &str = "SELECT CONSTRAINT_SCHEMA,CONSTRAINT_NAME,TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,ORDINAL_POSITION FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
 // For a foreign key these are the referenced columns; for a check, the columns it reads.
@@ -268,8 +268,14 @@ pub async fn load_gsql_snapshot(
 /// Decode access-path rows without changing unique constraint coverage or fingerprints.
 pub(crate) fn index_rows(rows: &[Vec<Option<String>>], relations: &[Relation]) -> Result<Vec<super::SpannerIndex>, Refusal> {
     use std::collections::BTreeMap;
-    type IndexKeys = BTreeMap<(String, String, String), (super::SpannerIndex, BTreeMap<u64, String>)>;
+    type IndexKeys = BTreeMap<(String, String, String), (super::SpannerIndex, BTreeMap<u64, String>, (bool, String, bool), bool)>;
     let mut indexes = IndexKeys::new();
+    let boolean = |row: &[Option<String>], position| -> Result<bool, Refusal> {
+        match cell(row, position)? {
+            "true" | "YES" => Ok(true), "false" | "NO" => Ok(false),
+            _ => Err(unavailable()),
+        }
+    };
     for row in rows {
         let schema = cell(row,0)?;
         let table = cell(row,1)?;
@@ -277,22 +283,24 @@ pub(crate) fn index_rows(rows: &[Vec<Option<String>>], relations: &[Relation]) -
         let name = cell(row,2)?;
         let index_type = cell(row,3)?;
         let null_filtered = match cell(row,4)? { "true" | "YES" => true, "false" | "NO" => false, _ => return Err(unavailable()) };
-        let (index, columns) = indexes.entry((schema.into(),table.into(),name.into())).or_insert_with(|| (super::SpannerIndex {
-            schema: schema.into(), table: table.into(), name: name.into(), index_type: index_type.into(), key_columns: vec![], null_filtered,
-        },BTreeMap::new()));
-        if index.index_type != index_type || index.null_filtered != null_filtered { return Err(unavailable()); }
+        let metadata = (boolean(row,7)?, cell(row,8)?.to_owned(), boolean(row,9)?);
+        let enforced_unique = metadata.0 && metadata.1 == "READ_WRITE" && !metadata.2;
+        let (index, columns, previous_metadata, missing) = indexes.entry((schema.into(),table.into(),name.into())).or_insert_with(|| (super::SpannerIndex {
+            schema: schema.into(), table: table.into(), name: name.into(), index_type: index_type.into(), key_columns: vec![], null_filtered, enforced_unique,
+        },BTreeMap::new(),metadata.clone(),false));
+        if index.index_type != index_type || index.null_filtered != null_filtered || *previous_metadata != metadata { return Err(unavailable()); }
         match (optional(row,5)?,optional(row,6)?) {
             (Some(column),Some(ordinal)) => {
                 let ordinal = ordinal.parse::<u64>().map_err(|_| unavailable())?;
                 if ordinal == 0 || columns.insert(ordinal,column).is_some() { return Err(unavailable()); }
             }
-            (None,None) => {},
+            (None,None) => *missing = true,
             _ => return Err(unavailable()),
         }
     }
-    Ok(indexes.into_values().map(|(mut index, columns)| {
+    Ok(indexes.into_values().map(|(mut index, columns, _, missing)| {
         // Missing ordinals make the key unknown rather than approving a partial key.
-        if columns.keys().copied().eq(1..=columns.len() as u64) { index.key_columns = columns.into_values().collect(); }
+        if !missing && columns.keys().copied().eq(1..=columns.len() as u64) { index.key_columns = columns.into_values().collect(); }
         index
     }).collect())
 }
@@ -414,21 +422,48 @@ pub(crate) mod tests {
     #[test]
     fn secondary_index_keys_preserve_order_and_unique_coverage() {
         let relation = Relation { schema: "".into(), name: "records".into(), kind: RelationKind::Table, columns: vec![], primary_key: vec![], view_definition: None };
-        let rows = vec![row(&["","records","by_key","INDEX","false","b","2"]),row(&["","records","by_key","INDEX","false","a","1"]),row(&["","records","unknown_key","SEARCH","true","NULL","NULL"])];
+        let rows = vec![row(&["","records","by_key","INDEX","false","b","2","false","READ_WRITE","false"]),row(&["","records","by_key","INDEX","false","a","1","false","READ_WRITE","false"]),row(&["","records","unknown_key","SEARCH","true","NULL","NULL","false","READ_WRITE","false"])];
         let indexes = index_rows(&rows, std::slice::from_ref(&relation)).unwrap();
         assert_eq!(indexes[0].key_columns,["a","b"]);
         assert!(indexes[1].key_columns.is_empty());
         assert!(indexes[1].null_filtered);
-        assert!(!INDEXES.contains("i.IS_UNIQUE"));
+        assert!(INDEXES.contains("i.IS_UNIQUE,i.INDEX_STATE,i.SPANNER_IS_MANAGED"));
         assert!(INDEXES.contains("ic.ORDINAL_POSITION IS NOT NULL"));
         let base = Snapshot::new(vec![relation],vec![],vec![],0);
         let mut loaded = base.clone(); loaded.spanner_indexes = indexes;
         assert_eq!(loaded.clone().with_constraints(vec![]).fingerprint,base.fingerprint);
         assert_eq!(loaded.constraints,base.constraints);
-        let gaps = vec![row(&["","records","by_key","INDEX","false","b","2"])];
+        let gaps = vec![row(&["","records","by_key","INDEX","false","b","2","false","READ_WRITE","false"])];
         assert!(index_rows(&gaps,&loaded.relations).unwrap()[0].key_columns.is_empty());
         let duplicate = vec![rows[0].clone(),rows[0].clone()];
         assert!(index_rows(&duplicate,&loaded.relations).is_err());
+    }
+    #[test]
+    fn secondary_index_unique_proof_requires_ready_unmanaged_consistent_metadata() {
+        let relation = Relation { schema: "".into(), name: "records".into(), kind: RelationKind::Table, columns: vec![], primary_key: vec![], view_definition: None };
+        let good = row(&["","records","by_key","INDEX","false","a","1","true","READ_WRITE","false"]);
+        let decode = |rows: &[Vec<Option<String>>]| index_rows(rows, std::slice::from_ref(&relation));
+        assert!(decode(std::slice::from_ref(&good)).unwrap()[0].enforced_unique);
+        for (position, value) in [(7,"false"),(8,"WRITE_ONLY_VALIDATE_UNIQUE"),(8,"UNKNOWN"),(9,"true")] {
+            let mut r = good.clone(); r[position] = Some(value.into());
+            assert!(!decode(&[r]).unwrap()[0].enforced_unique);
+        }
+        let mut pg = good.clone(); pg[7] = Some("YES".into()); pg[9] = Some("NO".into());
+        assert!(decode(&[pg]).unwrap()[0].enforced_unique);
+        for position in [7,8,9] {
+            let mut r = good.clone(); r[position] = None;
+            assert!(decode(&[r]).is_err());
+        }
+        for position in [7,9] {
+            let mut r = good.clone(); r[position] = Some("unknown".into());
+            assert!(decode(&[r]).is_err());
+        }
+        let mut r = good.clone(); r[5] = Some("b".into()); r[6] = Some("2".into()); r[7] = Some("false".into());
+        assert!(decode(&[good.clone(),r]).is_err());
+        let mut missing = good.clone(); missing[5] = None; missing[6] = None;
+        assert!(decode(&[good,missing]).unwrap()[0].key_columns.is_empty());
+        let legacy: super::super::SpannerIndex = serde_json::from_str(r#"{"schema":"","table":"records","name":"by_key","index_type":"INDEX","key_columns":["a"],"null_filtered":false}"#).unwrap();
+        assert!(!legacy.enforced_unique);
     }
     #[tokio::test]
     async fn snapshot_and_conservative_dependents() {

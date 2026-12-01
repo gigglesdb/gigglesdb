@@ -19,7 +19,7 @@ async fn indexed_fixture() -> (Fixture, Arc<Mutex<Vec<ReadLogRecord>>>) {
         name: "by_country".into(),
         index_type: "INDEX".into(),
         key_columns: vec!["country".into()],
-        null_filtered: false,
+        null_filtered: false, enforced_unique: false,
     });
     let mut policy = (**f.svc.ctx.policy.read().unwrap()).clone();
     for column in ["id", "country"] {
@@ -201,4 +201,74 @@ async fn native_index_refusals_are_audited_before_forwarding_and_session_checked
                 && r.rows == 0
                 && r.tokens_released.is_empty())
     );
+}
+
+async fn unique_index_fixture() -> (Fixture, Arc<Mutex<Vec<ReadLogRecord>>>) {
+    let (f, records) = indexed_fixture().await;
+    let mut snapshot = (**f.svc.ctx.snapshot.read().unwrap()).clone();
+    snapshot.spanner_indexes[0].name = "by_email".into();
+    snapshot.spanner_indexes[0].key_columns = vec!["email".into()];
+    snapshot.spanner_indexes[0].enforced_unique = true;
+    *f.svc.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+    (f, records)
+}
+
+#[tokio::test]
+async fn native_unique_index_equality_uses_session_codec_and_output_pipeline() {
+    let (f, records) = unique_index_fixture().await;
+    let mut req = customer_read(&f).await;
+    req.index = "by_email".into();
+    req.key_set = Some(KeySet { keys: vec![ListValue { values: vec![f.token()] }], ..Default::default() });
+    let result = f.svc.read(f.request(req.clone(), "alice")).await.unwrap().into_inner();
+    assert_eq!(result.rows[0].values, [f.token()]);
+    let parts = f.svc.streaming_read(f.request(req.clone(), "alice")).await.unwrap().into_inner().collect::<Vec<_>>().await;
+    let values = parts.into_iter().flat_map(|part| part.unwrap().values).collect::<Vec<_>>();
+    assert_eq!(values, [f.token()]);
+    let mut expected = req;
+    expected.key_set.as_mut().unwrap().keys[0].values[0] = text("private@example.com");
+    assert_eq!(*f.fake.reads.lock().unwrap(), [expected.clone(),expected]);
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), 4);
+    assert!(records.iter().all(|r| matches!(r.outcome, Outcome::Allowed)
+        && r.statement == "Read table=customers columns=email"));
+    assert_eq!(records.iter().map(|r| r.rows).sum::<u64>(), 2);
+    assert_eq!(records.iter().map(|r| r.tokens_released.len()).sum::<usize>(), 2);
+}
+
+#[tokio::test]
+async fn native_unique_index_equality_refuses_wrong_context_domain_and_plaintext_before_upstream() {
+    let (f, records) = unique_index_fixture().await;
+    let mut req = customer_read(&f).await;
+    req.index = "by_email".into();
+    let policy = f.svc.ctx.policy.read().unwrap().clone();
+    let bob = f.svc.authenticate(&f.request((), "bob")).unwrap();
+    let alice = f.svc.authenticate(&f.request((), "alice")).unwrap();
+    let foreign_context = f.svc.convert(&bob, &policy, &domain(), &ColumnType::Text, &text("private@example.com"), false).unwrap();
+    let foreign_domain = f.svc.convert(&alice, &policy, &crate::policy::DomainName("other".into()), &ColumnType::Text, &text("private@example.com"), false).unwrap();
+    for value in [foreign_context, foreign_domain, text("private@example.com")] {
+        req.key_set = Some(KeySet { keys: vec![ListValue { values: vec![value] }], ..Default::default() });
+        assert!(f.svc.read(f.request(req.clone(), "alice")).await.is_err());
+        assert!(f.svc.streaming_read(f.request(req.clone(), "alice")).await.is_err());
+    }
+    assert!(f.fake.reads.lock().unwrap().is_empty());
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), 6);
+    assert!(records.iter().all(|r| matches!(r.outcome, Outcome::Refused(_)) && r.rows == 0 && r.tokens_released.is_empty()));
+}
+
+#[tokio::test]
+async fn native_unique_index_equality_rechecks_unique_proof_without_fingerprint_change() {
+    let (f, records) = unique_index_fixture().await;
+    let mut req = customer_read(&f).await;
+    req.index = "by_email".into();
+    req.key_set = Some(KeySet { keys: vec![ListValue { values: vec![f.token()] }], ..Default::default() });
+    let mut snapshot = (**f.svc.ctx.snapshot.read().unwrap()).clone();
+    let fingerprint = snapshot.clone().with_constraints(snapshot.constraints.clone()).fingerprint;
+    snapshot.spanner_indexes[0].enforced_unique = false;
+    assert_eq!(snapshot.clone().with_constraints(snapshot.constraints.clone()).fingerprint, fingerprint);
+    *f.svc.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+    assert!(f.svc.read(f.request(req.clone(), "alice")).await.is_err());
+    assert!(f.svc.streaming_read(f.request(req, "alice")).await.is_err());
+    assert!(f.fake.reads.lock().unwrap().is_empty());
+    assert_eq!(records.lock().unwrap().len(), 2);
 }

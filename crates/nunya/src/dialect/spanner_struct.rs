@@ -185,21 +185,21 @@ pub fn lower_read(
         ));
     }
     let table = table(snapshot, &req.table)?;
-    let index_keys;
+    let mut index_keys;
     let key_names = if req.index.is_empty() {
         &table.primary_key
     } else {
         index_keys = snapshot.spanner_index_keys(table, &req.index).ok_or_else(refuse)?;
-        // A secondary index determines ordering even for all/prefix reads and
-        // ties on its declared keys. Refuse every protected effective key,
-        // including equality requests, rather than leaking that ordering.
-        for key in &index_keys {
-            let column = reference(table, column(table, key)?);
-            if policy.treatment(&column) != Some(&Treatment::Show)
-                || policy.json_filter(&column).is_some()
-            {
-                return Err(refuse());
-            }
+        // Multiple rows expose index ordering, including implicit PK suffixes.
+        // Only an enforced unique index's exact declared key can avoid that.
+        if index_keys.iter().any(|key| {
+            let reference = ColumnRef {
+                schema: table.schema.clone(), table: table.name.clone(), column: key.clone(),
+            };
+            policy.treatment(&reference) != Some(&Treatment::Show)
+                || policy.json_filter(&reference).is_some()
+        }) {
+            index_keys = protected_index_equality(req, snapshot, table, policy, &index_keys)?;
         }
         &index_keys
     };
@@ -232,6 +232,56 @@ pub fn lower_read(
         false,
     )?;
     Ok(out)
+}
+/// Deliberately narrow native exception: scalar text declared keys, one exact
+/// non-NULL key, at least one blind component, and shown implicit PK suffixes.
+/// Input values still pass through the normal checker and session/domain codec.
+fn protected_index_equality(
+    req: &ReadRequest,
+    snapshot: &Snapshot,
+    table: &Relation,
+    policy: &Policy,
+    effective_keys: &[String],
+) -> Result<Vec<String>, Refusal> {
+    // spanner_index_keys has already rejected ambiguous names and non-INDEX
+    // paths and resolved every declared/effective key without duplicates.
+    let index = snapshot.spanner_indexes.iter().find(|index| {
+        index.schema.eq_ignore_ascii_case(&table.schema)
+            && index.table.eq_ignore_ascii_case(&table.name)
+            && index.name.eq_ignore_ascii_case(&req.index)
+    }).ok_or_else(refuse)?;
+    if !index.enforced_unique { return Err(refuse()); }
+    let set = req.key_set.as_ref().ok_or_else(refuse)?;
+    if set.all || !set.ranges.is_empty() || set.keys.len() != 1
+        || set.keys[0].values.len() != index.key_columns.len()
+        || set.keys[0].values.iter().any(|value| !matches!(value.kind,
+            Some(prost_types::value::Kind::StringValue(_))))
+    {
+        return Err(refuse());
+    }
+    let mut declared = vec![];
+    let mut blind = false;
+    for name in &index.key_columns {
+        let col = column(table, name)?;
+        let reference = reference(table, col);
+        if col.ty != ColumnType::Text || col.generated.is_some()
+            || policy.json_filter(&reference).is_some() { return Err(refuse()); }
+        match policy.treatment(&reference) {
+            Some(Treatment::Blind { .. }) => blind = true,
+            Some(Treatment::Show) => {},
+            _ => return Err(refuse()),
+        }
+        declared.push(col.name.clone());
+    }
+    if !blind { return Err(refuse()); }
+    for key in effective_keys.iter().filter(|key| !declared.contains(key)) {
+        let reference = reference(table, column(table, key)?);
+        if policy.treatment(&reference) != Some(&Treatment::Show)
+            || policy.json_filter(&reference).is_some() { return Err(refuse()); }
+    }
+    // The SDK contract accepts declared keys only; never append implicit PK
+    // values to the request or pretend the physical suffix is caller-addressable.
+    Ok(declared)
 }
 /// Lower a single Commit mutation for the shared policy checker.
 pub fn lower_mutation(
@@ -405,7 +455,7 @@ mod tests {
         policy.columns.insert(reference(&snapshot.relations[0], &snapshot.relations[0].columns[1]), Treatment::Show);
         snapshot.spanner_indexes.push(crate::schema::SpannerIndex {
             schema: "".into(), table: "Users".into(), name: "ByName".into(),
-            index_type: "INDEX".into(), key_columns: vec!["Name".into()], null_filtered: false,
+            index_type: "INDEX".into(), key_columns: vec!["Name".into()], null_filtered: false, enforced_unique: false,
         });
         let mut req = request();
         req.index = "bYnAmE".into();
@@ -500,6 +550,75 @@ mod tests {
             rules: vec![], mode: crate::json::filter::JsonMode::Show,
         });
         assert!(lower_read(&req, &snapshot, &policy).is_err());
+    }
+    fn unique_fixture() -> (Snapshot, Policy, ReadRequest) {
+        let (mut s, p, mut r) = index_fixture();
+        s.spanner_indexes[0].key_columns = vec!["Email".into()];
+        s.spanner_indexes[0].enforced_unique = true;
+        s.relations[0].columns[0].nullable = true;
+        r.key_set.as_mut().unwrap().keys[0].values = vec![Value {
+            kind: Some(prost_types::value::Kind::StringValue("opaque-token".into())),
+        }];
+        (s, p, r)
+    }
+    #[test]
+    fn protected_unique_index_exact_declared_key_uses_normal_checker() {
+        let (mut s, p, mut r) = unique_fixture();
+        for filtered in [false, true] {
+            s.spanner_indexes[0].null_filtered = filtered;
+            let lowered = lower_read(&r, &s, &p).unwrap();
+            assert_eq!(lowered.positions, [ValuePosition::Key { key: 0, part: 0 }]);
+            assert_eq!(check(&lowered.stmt, &p, &s).unwrap().inputs.len(), 1);
+        }
+        s.spanner_indexes[0].key_columns.insert(0, "Name".into());
+        r.key_set.as_mut().unwrap().keys[0].values.insert(0, Value {
+            kind: Some(prost_types::value::Kind::StringValue("plain".into())),
+        });
+        let lowered = lower_read(&r, &s, &p).unwrap();
+        assert_eq!(lowered.positions, [ValuePosition::Key { key: 0, part: 1 }]);
+        assert_eq!(check(&lowered.stmt, &p, &s).unwrap().inputs.len(), 1);
+    }
+    #[test]
+    fn protected_unique_index_refuses_every_nonexact_or_null_shape() {
+        let (s, p, r) = unique_fixture();
+        let key = r.key_set.as_ref().unwrap().keys[0].clone();
+        let range = googleapis_tonic_google_spanner_v1::google::spanner::v1::KeyRange {
+            start_key_type: Some(key_range::StartKeyType::StartClosed(key.clone())),
+            end_key_type: Some(key_range::EndKeyType::EndClosed(key.clone())),
+        };
+        for set in [
+            KeySet::default(),
+            KeySet { all: true, keys: vec![key.clone()], ..Default::default() },
+            KeySet { keys: vec![key.clone(), key.clone()], ..Default::default() },
+            KeySet { keys: vec![values(0)], ..Default::default() },
+            KeySet { keys: vec![values(2)], ..Default::default() },
+            KeySet { keys: vec![ListValue { values: vec![Value { kind: Some(prost_types::value::Kind::NullValue(0)) }] }], ..Default::default() },
+            KeySet { keys: vec![key], ranges: vec![range.clone()], ..Default::default() },
+            KeySet { ranges: vec![range], ..Default::default() },
+        ] {
+            let mut req = r.clone(); req.key_set = Some(set);
+            assert_eq!(lower_read(&req, &s, &p).unwrap_err().code, NyCode::NotAnalysable);
+        }
+    }
+    #[test]
+    fn protected_unique_index_requires_trusted_unique_text_and_shown_suffix() {
+        let (s, p, r) = unique_fixture();
+        let mut bad = vec![];
+        let mut x = s.clone(); x.spanner_indexes[0].enforced_unique = false; bad.push(x);
+        let mut x = s.clone(); x.spanner_indexes.push(x.spanner_indexes[0].clone()); bad.push(x);
+        let mut x = s.clone(); x.spanner_indexes[0].index_type = "SEARCH".into(); bad.push(x);
+        let mut x = s.clone(); x.spanner_indexes[0].key_columns.clear(); bad.push(x);
+        let mut x = s.clone(); x.relations[0].columns[0].generated = Some("opaque".into()); bad.push(x);
+        let mut x = s.clone(); x.relations[0].columns[0].ty = ColumnType::Int8; bad.push(x);
+        for x in bad { assert!(lower_read(&r, &x, &p).is_err()); }
+        let suffix = reference(&s.relations[0], &s.relations[0].columns[1]);
+        let declared = reference(&s.relations[0], &s.relations[0].columns[0]);
+        for key in [suffix, declared] {
+            let mut policy = p.clone(); policy.columns.insert(key.clone(), Treatment::Masked { placeholder: None });
+            assert!(lower_read(&r, &s, &policy).is_err());
+            policy = p.clone(); policy.json_filters.insert(key, crate::policy::JsonColumnFilter { rules: vec![], mode: crate::json::filter::JsonMode::Show });
+            assert!(lower_read(&r, &s, &policy).is_err());
+        }
     }
     #[test]
     fn mutation_commit_timestamp_is_generated_only_for_timestamp_columns() {

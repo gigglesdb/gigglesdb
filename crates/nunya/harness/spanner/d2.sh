@@ -4,9 +4,9 @@ set -euo pipefail
 scenarios=()
 for scenario in "$@"; do
   case "$scenario" in
-    resume|stream|probe|commit|index) scenarios+=("$scenario") ;;
-    all) scenarios+=(probe resume stream commit index) ;;
-    *) echo 'FAIL setup arguments expected-resume-stream-probe-commit-index-or-all'; exit 1 ;;
+    resume|stream|probe|commit|index|index-equality) scenarios+=("$scenario") ;;
+    all) scenarios+=(probe resume stream commit index index-equality) ;;
+    *) echo 'FAIL setup arguments expected-resume-stream-probe-commit-index-index-equality-or-all'; exit 1 ;;
   esac
 done
 [[ ${#scenarios[@]} != 0 ]] || { echo 'FAIL setup arguments missing-scenario'; exit 1; }
@@ -166,7 +166,9 @@ if [[ " ${scenarios[*]} " == *" stream "* ]]; then
 fi
 expanded=()
 for scenario in "${scenarios[@]}"; do
-  if [[ $scenario == commit ]]; then
+  if [[ $scenario == index-equality ]]; then
+    expanded+=(index-equality-source index-equality)
+  elif [[ $scenario == commit ]]; then
     expanded+=(commit-control commit-stream-dml commit-revoked commit-expired commit-restart)
   else
     expanded+=("$scenario")
@@ -199,6 +201,31 @@ for scenario in "${expanded[@]}"; do
   } >"$NUNYA_D2_REVOKE"
   chmod 0700 "$NUNYA_D2_REVOKE"
   case "$scenario" in
+    index-equality-source|index-equality)
+      stage=index-equality
+      export NUNYA_D2_FOREIGN_TOKEN="$run/foreign-token"
+      "$run/client.exe" "$scenario"
+      if [[ $scenario == index-equality ]]; then
+        rm "$NUNYA_D2_FOREIGN_TOKEN"
+        python - "$run" "$scenario_session" <<'PY'
+import json, pathlib, sys
+records = []
+for path in pathlib.Path(sys.argv[1]).glob('serve-*.log'):
+    for line in path.read_text(encoding='utf-8').splitlines():
+        try: r = json.loads(line)
+        except ValueError: continue
+        if r.get('session') == sys.argv[2] and r.get('kind') == 'statement': records.append(r)
+allowed = [r for r in records if r.get('outcome') == 'allowed']
+refused = [r for r in records if r.get('outcome') != 'allowed']
+ok = (len(allowed) == 14 and sum(r['rows'] for r in allowed) == 6
+      and sum(len(r['tokens']) for r in allowed) == 6 and len(refused) == 11
+      and all(r['rows'] == 0 and not r['tokens'] for r in refused)
+      and all(r['statement'] == 'Read table=Customers columns=Email,Phone' for r in records))
+print(f'{"PASS" if ok else "FAIL"} index-equality audit allowed={len(allowed)} refused={len(refused)} released-rows={sum(r["rows"] for r in allowed)}')
+sys.exit(0 if ok else 1)
+PY
+      fi
+      ;;
     index)
       stage=index
       "$run/client.exe" index

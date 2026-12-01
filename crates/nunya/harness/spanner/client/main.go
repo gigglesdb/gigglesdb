@@ -159,6 +159,15 @@ func main() {
 	_ = os.Setenv("SPANNER_DISABLE_AFE_SERVER_TIMING", "true")
 	_ = os.Setenv("SPANNER_DISABLE_DIRECT_ACCESS_GRPC_BUILTIN_METRICS", "true")
 	_ = os.Setenv("GOOGLE_CLOUD_SPANNER_DISABLE_LOG_CLIENT_OPTIONS", "true")
+	if len(os.Args) == 2 && (os.Args[1] == "index-equality" || os.Args[1] == "index-equality-source") {
+		ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
+		defer cancel()
+		if err := indexEqualityScenario(ctx, os.Args[1] == "index-equality-source"); err != nil {
+			fmt.Printf("FAIL index-equality execution status-%s\n", status.Code(err))
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "index" {
 		ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 		defer cancel()

@@ -25,7 +25,7 @@ done
 wait_operation "$(post "$project/instances" '{"instanceId":"test-instance","instance":{"config":"projects/test-project/instanceConfigs/emulator-config","displayName":"Nunya harness","nodeCount":1}}')"
 for dialect in gsql pgdb; do
   if [[ $dialect == gsql ]]; then
-    ddl='["CREATE TABLE Customers (Id INT64 NOT NULL, Email STRING(MAX), Country STRING(MAX), Phone STRING(MAX), FailedPayments INT64) PRIMARY KEY(Id)","CREATE INDEX CustomersByCountry ON Customers(Country) STORING (Email, Phone)","CREATE INDEX CustomersByEmail ON Customers(Email) STORING (Phone)","CREATE TABLE Outbox (Id INT64 NOT NULL, ToAddress STRING(MAX), Template STRING(MAX)) PRIMARY KEY(Id)","CREATE TABLE Notes (Id INT64 NOT NULL, Body STRING(MAX)) PRIMARY KEY(Id)"]'
+    ddl='["CREATE TABLE Customers (Id INT64 NOT NULL, Email STRING(MAX), Country STRING(MAX), Phone STRING(MAX), FailedPayments INT64) PRIMARY KEY(Id)","CREATE INDEX CustomersByCountry ON Customers(Country) STORING (Email, Phone)","CREATE INDEX CustomersByEmail ON Customers(Email) STORING (Phone)","CREATE UNIQUE INDEX CustomersByEmailUnique ON Customers(Email) STORING (Phone)","CREATE UNIQUE NULL_FILTERED INDEX CustomersByEmailFiltered ON Customers(Email) STORING (Phone)","CREATE UNIQUE NULL_FILTERED INDEX CustomersByCountryEmail ON Customers(Country,Email) STORING (Phone)","CREATE TABLE Outbox (Id INT64 NOT NULL, ToAddress STRING(MAX), Template STRING(MAX)) PRIMARY KEY(Id)","CREATE TABLE Notes (Id INT64 NOT NULL, Body STRING(MAX)) PRIMARY KEY(Id)"]'
     request='{"createStatement":"CREATE DATABASE gsql","extraStatements":'"$ddl"'}'
   else
     # Lowercase unquoted identifiers mirror the PostgreSQL worked example.

@@ -2293,7 +2293,7 @@ pub(crate) mod tests {
         let f = Fixture::new();
         let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
         snapshot.spanner_pg = true;
-        snapshot.spanner_indexes = vec![crate::schema::SpannerIndex { schema: "public".into(), table: "items".into(), name: "by_value".into(), index_type: "INDEX".into(), key_columns: vec!["value".into()], null_filtered: false }];
+        snapshot.spanner_indexes = vec![crate::schema::SpannerIndex { schema: "public".into(), table: "items".into(), name: "by_value".into(), index_type: "INDEX".into(), key_columns: vec!["value".into()], null_filtered: false, enforced_unique: false }];
         *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot.clone());
         snapshot.relations[0].columns.push(Column { name: "id".into(), ty: ColumnType::Text, nullable: true, generated: None, default: None });
         snapshot.relations[0].primary_key = vec!["id".into()];

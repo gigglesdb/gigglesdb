@@ -417,7 +417,7 @@ mod tests {
                 name: name.into(),
                 index_type: kind.into(),
                 key_columns: vec![key.into()],
-                null_filtered: false,
+                null_filtered: false, enforced_unique: false,
             });
         }
         let mut policy = Policy {
@@ -530,6 +530,12 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+    #[test]
+    fn unique_index_proof_does_not_relax_sql_force_index() {
+        let (mut s, p) = fixture();
+        for index in &mut s.spanner_indexes { index.enforced_unique = true; }
+        assert_eq!(lower_gsql("SELECT secret FROM records@{FORCE_INDEX=by_secret} WHERE secret=@value", &s, &p).unwrap_err().code, NyCode::NotAnalysable);
     }
     #[test]
     fn index_ambiguity_json_rules_and_unknown_policy_refuse() {
