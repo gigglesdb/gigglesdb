@@ -1037,6 +1037,7 @@ mod generated_tests {
             other,
             inexact: false,
             nulls_equal: false,
+            paired: false,
         };
         let snapshot = pg::tests::generated_snapshot().with_constraints(vec![
             constraint(ConstraintKind::PrimaryKey, "coupons_pkey", &["id"], vec![]),
@@ -1069,6 +1070,26 @@ mod generated_tests {
         let warnings: Vec<_> = check_route(&doc, &snapshot).unwrap().into_iter().map(|w| w.message).collect();
         assert_eq!(warnings[0], "masked column public.coupons.code is covered by unique constraint coupons_code_key; every write to it is refused, including NULL, DEFAULT and leaving it out, because the constraint treats NULLs as equal");
         assert_eq!(warnings.len(), 2);
+        // A key mixing a plain column with a blind one accepts tokens, so it
+        // does not warn; a check over the blind column still does.
+        let mixed = pg::tests::generated_snapshot().with_constraints(vec![
+            constraint(ConstraintKind::PrimaryKey, "coupons_pkey", &["id", "code"], vec![]),
+        ]);
+        let domain = crate::policy::DomainName("codes".into());
+        let mut doc = default_doc();
+        doc.route_default = RouteDefault::Show;
+        doc.policy.domains.insert(domain.clone(), crate::policy::DomainSettings {
+            tokenize: crate::policy::TokenizeSetting::Off,
+            range: None,
+        });
+        doc.policy.columns.insert(coupons("code"), Treatment::Blind { domain });
+        assert!(check_route(&doc, &mixed).unwrap().is_empty());
+        let mut checked = mixed.constraints.clone();
+        checked.push(constraint(ConstraintKind::Check, "coupons_code_check", &["code"], vec![]));
+        let warnings: Vec<_> = check_route(&doc, &mixed.with_constraints(checked)).unwrap().into_iter().map(|w| w.message).collect();
+        assert_eq!(warnings, [
+            "blind column public.coupons.code is covered by check constraint coupons_code_check; token writes to it are refused",
+        ]);
     }
 
     #[test]

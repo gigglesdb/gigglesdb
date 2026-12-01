@@ -36,6 +36,15 @@ const TABLES: &[(&str, &[(&str, &str)])] = &[
     ("groups", &[("id", "show")]),
     ("members", &[("id", "show"), ("team_id", "show"), ("group_secret", "masked")]),
     ("promos", &[("id", "show"), ("code", "masked"), ("alias", "masked"), ("label", "show")]),
+    // Keys mixing plain and blind columns (domain "people").
+    ("accounts", &[("id", "show"), ("email", "people")]),
+    ("memberships", &[("account_id", "show"), ("email", "people"), ("role", "show")]),
+    ("invites", &[("id", "show"), ("account_id", "show"), ("email", "people"), ("note", "show")]),
+    ("seats", &[("account_id", "show"), ("email", "people")]),
+    ("transfers", &[("id", "show"), ("account_ref", "show"), ("holder", "people")]),
+    ("rewards", &[("id", "show"), ("account_id", "show"), ("code", "codes"), ("email", "people")]),
+    ("badges", &[("id", "show"), ("account_id", "show"), ("email", "people"), ("pin", "masked")]),
+    ("handles", &[("id", "show"), ("tenant", "show"), ("email", "people")]),
 ];
 /// Generated columns (table, column, columns read), with no policy rule of
 /// their own: promos.code_lower and promos.label_lower carry unique
@@ -44,6 +53,7 @@ const GENERATED: &[(&str, &str, &[&str])] = &[
     ("promos", "code_lower", &["code"]),
     ("promos", "alias_upper", &["alias"]),
     ("promos", "label_lower", &["label"]),
+    ("handles", "handle", &["tenant", "email"]),
 ];
 
 fn fixture(schema: &str) -> (Snapshot, Policy) {
@@ -128,6 +138,7 @@ fn fixture_with(schema: &str, nulls_equal: bool) -> (Snapshot, Policy) {
             other: other.iter().map(|(t, c)| reference(t, c)).collect(),
             inexact: false,
             nulls_equal: nulls_equal && matches!(kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique),
+            paired: kind.is_foreign_key(),
         }
     };
     use ConstraintKind::*;
@@ -150,7 +161,34 @@ fn fixture_with(schema: &str, nulls_equal: bool) -> (Snapshot, Policy) {
         constraint("promos", PrimaryKey, "promos_pkey", &["id"], &[]),
         constraint("promos", Unique, "promos_code_lower_key", &["code_lower"], &[]),
         constraint("promos", Unique, "promos_label_lower_key", &["label_lower"], &[]),
+        constraint("accounts", PrimaryKey, "accounts_pkey", &["id"], &[]),
+        constraint("memberships", PrimaryKey, "memberships_pkey", &["account_id", "email"], &[]),
+        constraint("invites", PrimaryKey, "invites_pkey", &["id"], &[]),
+        constraint("seats", PrimaryKey, "seats_pkey", &["account_id", "email"], &[]),
+        constraint("transfers", PrimaryKey, "transfers_pkey", &["id"], &[]),
+        constraint("rewards", PrimaryKey, "rewards_pkey", &["id"], &[]),
+        constraint("rewards", Unique, "rewards_code_email_key", &["code", "email"], &[]),
+        constraint("badges", PrimaryKey, "badges_pkey", &["id"], &[]),
+        constraint("badges", Unique, "badges_account_email_pin_key", &["account_id", "email", "pin"], &[]),
+        constraint("handles", PrimaryKey, "handles_pkey", &["id"], &[]),
+        constraint("handles", Unique, "handles_handle_key", &["handle"], &[]),
     ];
+    // Foreign keys with their column pairing: memberships.account_id is a
+    // plain key into a table that also has a blind column; invites pairs
+    // plain with plain and blind with blind in one domain; transfers pairs
+    // plain with blind; rewards pairs blind columns of two domains.
+    for (name, child, child_columns, parent, parent_columns) in [
+        ("memberships_account_fkey", "memberships", &["account_id"][..], "accounts", &["id"][..]),
+        ("invites_membership_fkey", "invites", &["account_id", "email"][..], "memberships", &["account_id", "email"][..]),
+        ("transfers_seat_fkey", "transfers", &["account_ref", "holder"][..], "seats", &["email", "account_id"][..]),
+        ("rewards_seat_fkey", "rewards", &["account_id", "code"][..], "seats", &["account_id", "email"][..]),
+    ] {
+        let refs = |table: &'static str, columns: &[&'static str]| -> Vec<(&'static str, &'static str)> {
+            columns.iter().map(|c| (table, *c)).collect()
+        };
+        constraints.push(constraint(child, FkReferencing, name, child_columns, &refs(parent, parent_columns)));
+        constraints.push(constraint(parent, FkReferenced, name, parent_columns, &refs(child, child_columns)));
+    }
     for (name, child, parent, column) in [
         ("redemptions_key_fkey", "key_secret", "api_keys", "secret"),
         ("redemptions_vault_fkey", "vault_code", "vault", "code"),
@@ -417,6 +455,7 @@ fn unresolved_and_inexact_constraints_fail_closed() {
         other: vec![],
         inexact: true,
         nulls_equal: false,
+        paired: false,
     });
     constraints.push(ConstraintCoverage {
         schema: "public".into(),
@@ -427,6 +466,7 @@ fn unresolved_and_inexact_constraints_fail_closed() {
         other: vec![],
         inexact: true,
         nulls_equal: false,
+        paired: false,
     });
     let snapshot = snapshot.with_constraints(constraints);
     let run = |sql: &str| {
@@ -743,4 +783,209 @@ fn generated_columns_in_constraints_stand_for_the_columns_they_read() {
         refused(mutate_with(true, mutation::Operation::Insert(null_cell())), NyCode::MaskedExpression, "null cell").message(),
         VIA_GENERATED_NULL
     );
+}
+
+/// Writes into keys and foreign keys that mix plain columns with blind
+/// columns of one domain, on every route.
+mod mixed_keys {
+    use super::*;
+
+    #[test]
+    fn postgres_writes_into_pairwise_keys() {
+        for sql in [
+            // A (plain, blind) primary key: plain value and token, simple and
+            // extended protocol, ON CONFLICT and RETURNING.
+            "INSERT INTO memberships (account_id, email) VALUES ('a1', 'tok')",
+            "INSERT INTO memberships (account_id, email, role) VALUES ($1, $2, $3)",
+            "INSERT INTO memberships (account_id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            "INSERT INTO memberships (account_id, email) VALUES ($1, $2) RETURNING account_id",
+            "UPDATE memberships SET email = $1 WHERE account_id = $2",
+            "UPDATE memberships SET account_id = 'a2' WHERE account_id = 'a1'",
+            // A composite foreign key pairing plain with plain and blind with
+            // blind in one domain.
+            "INSERT INTO invites (id, account_id, email) VALUES (1, 'a1', 'tok')",
+            "INSERT INTO invites (id, account_id, email) VALUES ($1, $2, $3) RETURNING id",
+            "UPDATE invites SET account_id = $1, email = $2 WHERE id = 1",
+            // A plain foreign key into a table that also has a blind column.
+            "INSERT INTO accounts (id, email) VALUES (1, $1)",
+            "UPDATE accounts SET id = 2 WHERE id = 1",
+            // Deleting referenced rows of pairwise keys.
+            "DELETE FROM memberships WHERE account_id = $1",
+            "DELETE FROM accounts WHERE id = 1 RETURNING id",
+        ] {
+            pg(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+        }
+        let plan = pg("INSERT INTO invites (id, account_id, email) VALUES ($1, $2, $3)").unwrap();
+        assert_eq!(plan.inputs.len(), 1, "only the blind column's token is decrypted");
+    }
+
+    #[test]
+    fn postgres_refuses_mismatched_pairs_and_masked_keys() {
+        for sql in [
+            // A plain column paired with a blind one, either way round.
+            "INSERT INTO transfers (id, account_ref) VALUES (1, 'x')",
+            "INSERT INTO transfers (id, holder) VALUES ($1, $2)",
+            "UPDATE transfers SET account_ref = $1 WHERE id = 1",
+            // Blind columns of two domains, paired or in one unique constraint.
+            "INSERT INTO rewards (id, account_id) VALUES (1, 'x')",
+            "INSERT INTO rewards (id, code) VALUES (1, $1)",
+            "INSERT INTO rewards (id, email) VALUES (1, $1)",
+            // Deleting or rekeying rows those keys reference.
+            "DELETE FROM seats WHERE account_id = 'x'",
+            "UPDATE seats SET account_id = 'y' WHERE account_id = 'x'",
+            "UPDATE seats SET email = $1 WHERE account_id = 'x'",
+        ] {
+            refused(pg(sql), NyCode::TokenOutsideDomain, sql);
+        }
+        assert_eq!(
+            refused(pg("INSERT INTO transfers (id, holder) VALUES (1, $1)"), NyCode::TokenOutsideDomain, "message").message(),
+            "column transfers.holder is covered by foreign key constraint transfers_seat_fkey, which is not an equality over columns of one blind domain; a written value would confirm guesses of stored values"
+        );
+        assert_eq!(
+            refused(pg("DELETE FROM seats WHERE account_id = $1"), NyCode::TokenOutsideDomain, "message").message(),
+            "table seats is referenced by foreign key constraint rewards_seat_fkey, which is not an equality over columns of one blind domain; deleting or rekeying a referenced row would confirm guesses of stored values"
+        );
+        // A masked column anywhere in the key.
+        for sql in [
+            "INSERT INTO badges (id, email) VALUES (1, $1)",
+            "INSERT INTO badges (id, account_id) VALUES (1, 'x')",
+            "UPDATE badges SET account_id = $1 WHERE id = 1",
+        ] {
+            refused(pg(sql), NyCode::MaskedExpression, sql);
+        }
+    }
+
+    #[test]
+    fn generated_key_columns_reading_mixed_treatments_refuse_tokens() {
+        // handles.handle reads a plain and a blind column and is blind in the
+        // blind column's domain by an explicit rule: a token under its unique
+        // index would be compared through the plain column's value, so it is
+        // refused; plain values keep the earlier exemption of exact keys.
+        let (snapshot, mut policy) = fixture("public");
+        policy.columns.insert(
+            ColumnRef { schema: "public".into(), table: "handles".into(), column: "handle".into() },
+            Treatment::Blind { domain: DomainName("people".into()) },
+        );
+        let run = |sql: &str| {
+            let statements = PgLowering.lower(sql, &snapshot, &policy, &[]).unwrap();
+            check(&statements[0], &policy, &snapshot)
+        };
+        let error = refused(run("INSERT INTO handles (id, email) VALUES (1, $1)"), NyCode::TokenOutsideDomain, "token");
+        assert_eq!(
+            error.message(),
+            "column handles.email (read by generated column handles.handle) is covered by unique constraint handles_handle_key, which is not an equality over columns of one blind domain; a written value would confirm guesses of stored values"
+        );
+        run("UPDATE handles SET tenant = $1 WHERE id = 1").unwrap();
+    }
+
+    #[test]
+    fn unpaired_composite_foreign_keys_keep_the_one_domain_rule() {
+        // A loader that cannot read the pairing (the Spanner information
+        // schema) leaves a composite key unpaired: it then accepts writes
+        // only when every column on both sides is blind in one domain.
+        let (snapshot, policy) = fixture("public");
+        let mut constraints = snapshot.constraints.clone();
+        for c in &mut constraints {
+            c.paired = false;
+        }
+        let snapshot = snapshot.with_constraints(constraints);
+        let run = |sql: &str| {
+            let statements = PgLowering.lower(sql, &snapshot, &policy, &[]).unwrap();
+            check(&statements[0], &policy, &snapshot)
+        };
+        for sql in [
+            "INSERT INTO invites (id, account_id, email) VALUES (1, $1, $2)",
+            "INSERT INTO invites (id, account_id) VALUES (1, 'a1')",
+            "DELETE FROM memberships WHERE account_id = 'a1'",
+        ] {
+            refused(run(sql), NyCode::TokenOutsideDomain, sql);
+        }
+        // Single-column keys are paired whatever the loader knows.
+        for sql in [
+            "INSERT INTO memberships (account_id, email) VALUES ($1, $2)",
+            "INSERT INTO redemptions (id, coupon_code) VALUES (1, $1)",
+            "DELETE FROM accounts WHERE id = 1",
+        ] {
+            run(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+        }
+    }
+
+    #[test]
+    fn googlesql_dml_writes_into_pairwise_keys() {
+        for sql in [
+            "INSERT INTO memberships (account_id, email) VALUES (@a, @e)",
+            "INSERT INTO memberships (account_id, email) VALUES (@a, @e) THEN RETURN account_id",
+            "UPDATE memberships SET email = @e WHERE account_id = @a THEN RETURN role",
+            "INSERT INTO invites (id, account_id, email) VALUES (1, @a, @e) THEN RETURN id",
+            "INSERT INTO accounts (id, email) VALUES (1, @e)",
+            "DELETE FROM memberships WHERE account_id = @a THEN RETURN account_id",
+            "DELETE FROM accounts WHERE id = 1",
+        ] {
+            gsql(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+        }
+        for sql in [
+            "INSERT INTO transfers (id, account_ref) VALUES (1, @a)",
+            "INSERT INTO transfers (id, holder) VALUES (1, @h) THEN RETURN id",
+            "INSERT INTO rewards (id, account_id) VALUES (1, @a)",
+            "INSERT INTO rewards (id, code) VALUES (1, @c) THEN RETURN id",
+            "DELETE FROM seats WHERE account_id = @a",
+        ] {
+            refused(gsql(sql), NyCode::TokenOutsideDomain, sql);
+        }
+        for sql in [
+            "INSERT INTO badges (id, email) VALUES (1, @e)",
+            "INSERT INTO badges (id, account_id) VALUES (1, @a) THEN RETURN id",
+        ] {
+            refused(gsql(sql), NyCode::MaskedExpression, sql);
+        }
+    }
+
+    #[test]
+    fn mutations_write_into_pairwise_keys() {
+        use mutation::Operation::{Delete, Insert, InsertOrUpdate, Replace, Update};
+        let operations: [fn(mutation::Write) -> mutation::Operation; 4] =
+            [Insert, Update, InsertOrUpdate, Replace];
+        for operation in operations {
+            let plan = mutate(operation(write("memberships", &["account_id", "email"], vec![text("a1"), text("tok")])))
+                .unwrap();
+            assert_eq!(plan.inputs.len(), 1, "the same-domain token is decrypted");
+            mutate(operation(write("invites", &["id", "account_id", "email"], vec![text("1"), text("a1"), text("tok")])))
+                .unwrap();
+            mutate(operation(write("accounts", &["id", "email"], vec![text("1"), text("tok")]))).unwrap();
+            refused(
+                mutate(operation(write("transfers", &["id", "account_ref"], vec![text("1"), text("x")]))),
+                NyCode::TokenOutsideDomain,
+                "plain paired with blind",
+            );
+            refused(
+                mutate(operation(write("rewards", &["id", "code"], vec![text("1"), text("tok")]))),
+                NyCode::TokenOutsideDomain,
+                "two domains",
+            );
+            refused(
+                mutate(operation(write("badges", &["id", "email"], vec![text("1"), text("tok")]))),
+                NyCode::MaskedExpression,
+                "masked in the key",
+            );
+            // Replace deletes the row a foreign key references.
+            let seat = mutate(operation(write("seats", &["account_id", "email"], vec![text("a1"), text("tok")])));
+            if matches!(operation(write("seats", &[], vec![])), Replace(_)) {
+                refused(seat, NyCode::TokenOutsideDomain, "seat replace");
+            } else {
+                seat.unwrap();
+            }
+        }
+        let keys = || googleapis_tonic_google_spanner_v1::google::spanner::v1::KeySet {
+            keys: vec![ListValue { values: vec![text("a1"), text("tok")] }],
+            ..Default::default()
+        };
+        let delete = |table: &str| {
+            mutate(Delete(mutation::Delete {
+                table: table.into(),
+                key_set: Some(keys()),
+            }))
+        };
+        delete("memberships").unwrap();
+        refused(delete("seats"), NyCode::TokenOutsideDomain, "seat delete");
+    }
 }

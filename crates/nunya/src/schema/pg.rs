@@ -342,6 +342,8 @@ fn pg_coverage(
                     other: refs(&row.schema, &row.table, &row.columns),
                     inexact: false,
                     nulls_equal: false,
+                    // conkey and confkey are read in key order.
+                    paired: row.columns.len() == row.referenced_columns.len(),
                 });
             }
             if row.schema == schema && row.table == table {
@@ -354,6 +356,7 @@ fn pg_coverage(
                     other: refs(&parent_schema, &parent_table, &row.referenced_columns),
                     inexact: false,
                     nulls_equal: false,
+                    paired: row.columns.len() == row.referenced_columns.len(),
                 });
             }
             continue;
@@ -383,6 +386,7 @@ fn pg_coverage(
             other: vec![],
             inexact: row.inexact,
             nulls_equal,
+            paired: false,
         });
     }
     Ok(out)
@@ -660,6 +664,9 @@ pub(crate) mod tests {
             ("grants_key_fkey", ConstraintKind::FkReferenced, "id".to_owned(), false, vec!["public.grants.key_id".to_owned()]),
             ("api_keys_parent_fkey", ConstraintKind::FkReferencing, "owner".to_owned(), false, vec!["other.owners.name".to_owned()]),
         ]);
+        // conkey and confkey are read in key order, so both sides are paired.
+        assert!(found.iter().filter(|c| c.kind.is_foreign_key()).all(|c| c.paired));
+        assert!(found.iter().filter(|c| !c.kind.is_foreign_key()).all(|c| !c.paired));
         let mut unknown = constraint("trigger", "t", "api_keys", &["id"]);
         assert_eq!(pg_coverage("public", "api_keys", &all, &[unknown.clone()]).unwrap_err().code, NyCode::SchemaStale);
         unknown.kind = "f".into();

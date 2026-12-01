@@ -636,6 +636,7 @@ pub(crate) mod tests {
             other: vec![],
             inexact: false,
             nulls_equal: nullable,
+            paired: false,
         };
         let expected = Snapshot::new(expected_relations, expected_dependents, search_path, 123)
             .with_column_ids(expected_ids)

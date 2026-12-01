@@ -4,7 +4,10 @@
 //! lower-case names), so both loaders read the same row shapes and share this
 //! assembly. Every cell is text.
 use super::{ColumnRef, ConstraintCoverage, ConstraintKind, Relation, RelationKind};
-use crate::error::{NyCode, Refusal};
+use crate::{
+    error::{NyCode, Refusal},
+    value::ColumnType,
+};
 use std::collections::BTreeMap;
 
 type Row = Vec<Option<String>>;
@@ -81,6 +84,107 @@ fn coverage(
         other,
         inexact,
         nulls_equal,
+        // Set by the caller for a foreign key whose pairing it can prove.
+        paired: false,
+    }
+}
+/// The type family a Spanner foreign key compares within: Spanner refuses a
+/// foreign key whose paired columns differ in type (lengths aside). `None`
+/// for a type this version does not classify, which may pair with any.
+fn family(ty: &ColumnType) -> Option<u8> {
+    Some(match ty {
+        ColumnType::Text | ColumnType::Varchar(_) | ColumnType::Bpchar(_) => 0,
+        ColumnType::Int2 | ColumnType::Int4 | ColumnType::Int8 => 1,
+        ColumnType::Bool => 2,
+        ColumnType::Bytea => 3,
+        ColumnType::Date => 4,
+        ColumnType::Timestamp | ColumnType::Timestamptz => 5,
+        ColumnType::Numeric => 6,
+        ColumnType::Json | ColumnType::Jsonb => 7,
+        ColumnType::Uuid => 8,
+        ColumnType::Array(_) | ColumnType::Enum(_) | ColumnType::Other(_) => return None,
+    })
+}
+fn column_type<'a>(relation: &'a Relation, name: &str) -> Option<&'a ColumnType> {
+    relation
+        .columns
+        .iter()
+        .find(|c| c.name == name)
+        .or_else(|| relation.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
+        .map(|c| &c.ty)
+}
+/// The referenced column paired with each referencing column of a composite
+/// foreign key, when the column types allow exactly one pairing.
+///
+/// The information-schema views do not say which referenced column each
+/// referencing column is compared with: CONSTRAINT_COLUMN_USAGE has no order,
+/// and the Spanner emulator reports POSITION_IN_UNIQUE_CONSTRAINT equal to
+/// ORDINAL_POSITION even when the referenced columns are listed in another
+/// order than the referenced key, so it cannot be trusted. Spanner does
+/// require each pair to have the same type, so a pairing is proven when it is
+/// the only one under which every pair's types match; otherwise the key stays
+/// unpaired. Returns the referenced columns in referencing-column order.
+fn type_pairing(
+    relations: &[Relation],
+    child: &Relation,
+    columns: &[String],
+    parent: &[ColumnRef],
+) -> Option<Vec<ColumnRef>> {
+    let mut parent: Vec<ColumnRef> = parent.to_vec();
+    parent.sort();
+    parent.dedup();
+    if columns.len() < 2 || columns.len() != parent.len() || columns.len() > 8 {
+        return None;
+    }
+    let first = &parent[0];
+    if parent.iter().any(|c| c.schema != first.schema || c.table != first.table) {
+        return None;
+    }
+    let parent_relation = find(relations, &first.schema, &first.table)?;
+    let families = |relation: &Relation, names: &mut dyn Iterator<Item = &String>| {
+        names
+            .map(|name| column_type(relation, name).map(family))
+            .collect::<Option<Vec<_>>>()
+    };
+    let child_families = families(child, &mut columns.iter())?;
+    let parent_families = families(parent_relation, &mut parent.iter().map(|c| &c.column))?;
+    let compatible = |a: Option<u8>, b: Option<u8>| a.is_none() || b.is_none() || a == b;
+    // Count type-consistent bijections, stopping at a second one.
+    fn search(
+        at: usize,
+        used: &mut Vec<bool>,
+        current: &mut Vec<usize>,
+        found: &mut Vec<Vec<usize>>,
+        ok: &dyn Fn(usize, usize) -> bool,
+    ) {
+        if found.len() > 1 {
+            return;
+        }
+        if at == used.len() {
+            found.push(current.clone());
+            return;
+        }
+        for j in 0..used.len() {
+            if !used[j] && ok(at, j) {
+                used[j] = true;
+                current.push(j);
+                search(at + 1, used, current, found, ok);
+                current.pop();
+                used[j] = false;
+            }
+        }
+    }
+    let mut found = vec![];
+    search(
+        0,
+        &mut vec![false; columns.len()],
+        &mut vec![],
+        &mut found,
+        &|i, j| compatible(child_families[i], parent_families[j]),
+    );
+    match found.as_slice() {
+        [only] => Some(only.iter().map(|&j| parent[j].clone()).collect()),
+        _ => None,
     }
 }
 /// Whether an index row says the index is NULL-filtered. GoogleSQL reports a
@@ -241,7 +345,15 @@ pub(crate) fn spanner_coverage(
             "CHECK" if clause.is_some_and(is_not_null_check) => {}
             "FOREIGN KEY" => {
                 let (columns, inexact) = or_all(own_keys(relation)?);
-                let parent: Vec<ColumnRef> = usage.get(&key).cloned().unwrap_or_default();
+                let mut parent: Vec<ColumnRef> = usage.get(&key).cloned().unwrap_or_default();
+                let pairing = if inexact {
+                    None
+                } else {
+                    type_pairing(relations, relation, &columns, &parent)
+                };
+                if let Some(paired) = &pairing {
+                    parent = paired.clone();
+                }
                 let child: Vec<ColumnRef> = columns
                     .iter()
                     .map(|column| ColumnRef {
@@ -263,7 +375,7 @@ pub(crate) fn spanner_coverage(
                             .iter()
                             .map(|c| stored(parent_relation, c))
                             .collect::<Result<Vec<_>, _>>()?;
-                        out.push(coverage(
+                        let mut referenced = coverage(
                             parent_relation,
                             ConstraintKind::FkReferenced,
                             name,
@@ -271,10 +383,12 @@ pub(crate) fn spanner_coverage(
                             child.clone(),
                             inexact,
                             false,
-                        ));
+                        );
+                        referenced.paired = pairing.is_some();
+                        out.push(referenced);
                     }
                 }
-                out.push(coverage(
+                let mut referencing = coverage(
                     relation,
                     ConstraintKind::FkReferencing,
                     name,
@@ -282,7 +396,9 @@ pub(crate) fn spanner_coverage(
                     parent,
                     inexact,
                     false,
-                ));
+                );
+                referencing.paired = pairing.is_some();
+                out.push(referencing);
             }
             // A check over named columns, or any constraint kind this
             // version does not know, covers the columns it names or the table.
@@ -391,6 +507,97 @@ mod tests {
         let unique = find_kind(&all, "coupons", ConstraintKind::Unique);
         assert_eq!(unique[0].columns, ["code"], "stored case is used");
         assert_eq!(find_kind(&all, "coupons", ConstraintKind::PrimaryKey).len(), 1);
+    }
+    fn typed(name: &str, columns: &[(&str, ColumnType)], key: &[&str]) -> Relation {
+        let mut r = relation(name, &columns.iter().map(|(c, _)| *c).collect::<Vec<_>>(), key);
+        for (column, (_, ty)) in r.columns.iter_mut().zip(columns) {
+            column.ty = ty.clone();
+        }
+        r
+    }
+    /// Rows as the emulator returns them for FOREIGN KEY (holder, account_ref)
+    /// REFERENCES seats (email, account_id) over PRIMARY KEY (account_id,
+    /// email): referencing columns in key order, referenced columns unordered.
+    fn composite_rows() -> SpannerConstraintRows {
+        SpannerConstraintRows {
+            constraints: vec![row(&["", "invites", "", "invites_seat_fkey", "FOREIGN KEY", "NULL"])],
+            key_columns: vec![
+                row(&["", "invites_seat_fkey", "", "invites", "account_ref", "2"]),
+                row(&["", "invites_seat_fkey", "", "invites", "holder", "1"]),
+            ],
+            usage: vec![
+                row(&["", "invites_seat_fkey", "", "seats", "account_id"]),
+                row(&["", "invites_seat_fkey", "", "seats", "email"]),
+            ],
+            ..Default::default()
+        }
+    }
+    fn pairs(all: &[ConstraintCoverage], table: &str, kind: ConstraintKind) -> (bool, Vec<(String, String)>) {
+        let c = find_kind(all, table, kind)[0];
+        (c.paired, c.columns.iter().cloned().zip(c.other.iter().map(|o| o.column.clone())).collect())
+    }
+    #[test]
+    fn composite_foreign_keys_pair_only_when_column_types_prove_it() {
+        let own = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        // email is text and account_id an integer on both sides: one pairing.
+        let relations = vec![
+            typed("seats", &[("account_id", ColumnType::Int8), ("email", ColumnType::Text)], &["account_id", "email"]),
+            typed("invites", &[("id", ColumnType::Int8), ("holder", ColumnType::Varchar(Some(256))), ("account_ref", ColumnType::Int8)], &["id"]),
+        ];
+        let all = spanner_coverage(&relations, &composite_rows()).unwrap();
+        assert_eq!(
+            pairs(&all, "invites", ConstraintKind::FkReferencing),
+            (true, vec![own("holder", "email"), own("account_ref", "account_id")])
+        );
+        assert_eq!(
+            pairs(&all, "seats", ConstraintKind::FkReferenced),
+            (true, vec![own("email", "holder"), own("account_id", "account_ref")])
+        );
+        // The pairing survives the snapshot, which keeps a paired key's order.
+        let snapshot = crate::schema::Snapshot::new(relations, vec![], vec![], 0).with_constraints(all);
+        assert_eq!(
+            pairs(&snapshot.constraints, "invites", ConstraintKind::FkReferencing),
+            (true, vec![own("holder", "email"), own("account_ref", "account_id")])
+        );
+        // A type this version cannot classify pairs with any type, so one
+        // classified pair can still force the pairing.
+        let relations = vec![
+            typed("seats", &[("account_id", ColumnType::Int8), ("email", ColumnType::Text)], &["account_id", "email"]),
+            typed("invites", &[("id", ColumnType::Int8), ("holder", ColumnType::Other("FLOAT32".into())), ("account_ref", ColumnType::Int8)], &["id"]),
+        ];
+        let all = spanner_coverage(&relations, &composite_rows()).unwrap();
+        assert_eq!(
+            pairs(&all, "invites", ConstraintKind::FkReferencing),
+            (true, vec![own("holder", "email"), own("account_ref", "account_id")])
+        );
+        // Two columns of one type, or unclassified types on one side, allow
+        // more than one pairing: the key stays unpaired.
+        for (holder, account_ref) in [
+            (ColumnType::Text, ColumnType::Text),
+            (ColumnType::Other("FLOAT32".into()), ColumnType::Array(Box::new(ColumnType::Int8))),
+        ] {
+            let relations = vec![
+                typed("seats", &[("account_id", ColumnType::Int8), ("email", ColumnType::Text)], &["account_id", "email"]),
+                typed("invites", &[("id", ColumnType::Int8), ("holder", holder), ("account_ref", account_ref)], &["id"]),
+            ];
+            let all = spanner_coverage(&relations, &composite_rows()).unwrap();
+            assert!(!find_kind(&all, "invites", ConstraintKind::FkReferencing)[0].paired);
+            assert!(!find_kind(&all, "seats", ConstraintKind::FkReferenced)[0].paired);
+        }
+        // No pairing matches the types (a catalog this version misreads), or
+        // the referenced columns are missing: unpaired.
+        let relations = vec![
+            typed("seats", &[("account_id", ColumnType::Bool), ("email", ColumnType::Bool)], &["account_id", "email"]),
+            typed("invites", &[("id", ColumnType::Int8), ("holder", ColumnType::Text), ("account_ref", ColumnType::Int8)], &["id"]),
+        ];
+        assert!(!find_kind(&spanner_coverage(&relations, &composite_rows()).unwrap(), "invites", ConstraintKind::FkReferencing)[0].paired);
+        let mut rows = composite_rows();
+        rows.usage.pop();
+        let relations = vec![
+            typed("seats", &[("account_id", ColumnType::Int8), ("email", ColumnType::Text)], &["account_id", "email"]),
+            typed("invites", &[("id", ColumnType::Int8), ("holder", ColumnType::Text), ("account_ref", ColumnType::Int8)], &["id"]),
+        ];
+        assert!(!find_kind(&spanner_coverage(&relations, &rows).unwrap(), "invites", ConstraintKind::FkReferencing)[0].paired);
     }
     #[test]
     fn null_filtering_maps_per_index_and_fails_closed() {

@@ -190,9 +190,18 @@ pub struct ConstraintCoverage {
     /// columns, and PostgreSQL NULLS NOT DISTINCT. Unknown counts as equal.
     #[serde(default = "nulls_equal_unknown")]
     pub nulls_equal: bool,
+    /// For a foreign key, whether `other[i]` is known to be the column that
+    /// `columns[i]` is compared with. A loader that cannot read the pairing
+    /// leaves it false; `other` is then kept sorted and a key over more than
+    /// one column is judged without pairs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paired: bool,
 }
 fn nulls_equal_unknown() -> bool {
     true
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 impl ConstraintCoverage {
     /// Fully qualified columns of this relation the constraint checks.
@@ -282,8 +291,11 @@ impl Snapshot {
     /// Attach constraint coverage and include it in the schema fingerprint.
     pub fn with_constraints(mut self, mut constraints: Vec<ConstraintCoverage>) -> Snapshot {
         for constraint in &mut constraints {
-            constraint.other.sort();
-            constraint.other.dedup();
+            // A paired foreign key keeps its catalog order, which is canonical.
+            if !constraint.paired {
+                constraint.other.sort();
+                constraint.other.dedup();
+            }
         }
         constraints.sort();
         constraints.dedup();
@@ -612,6 +624,7 @@ mod tests {
             other: vec![],
             inexact: false,
             nulls_equal: false,
+            paired: false,
         };
         let a = base.clone().with_constraints(vec![key("b", &["code"]), key("a", &["id"]), key("a", &["id"])]);
         let b = base.clone().with_constraints(vec![key("a", &["id"]), key("b", &["code"])]);
@@ -624,6 +637,30 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("constraints");
         assert_eq!(serde_json::from_value::<Snapshot>(legacy).unwrap(), base);
         assert_eq!(serde_json::from_slice::<Snapshot>(&serde_json::to_vec(&a).unwrap()).unwrap(), a);
+    }
+    #[test]
+    fn paired_foreign_keys_keep_their_column_order() {
+        let base = Snapshot::new(vec![relation("public")], vec![], vec![], 0);
+        let parent = |column: &str| ColumnRef { schema: "public".into(), table: "seats".into(), column: column.into() };
+        let fk = |paired: bool| ConstraintCoverage {
+            schema: "public".into(),
+            table: "items".into(),
+            kind: ConstraintKind::FkReferencing,
+            name: "items_seat_fkey".into(),
+            columns: vec!["owner".into(), "code".into()],
+            other: vec![parent("owner"), parent("code")],
+            inexact: false,
+            nulls_equal: false,
+            paired,
+        };
+        let paired = base.clone().with_constraints(vec![fk(true)]);
+        assert_eq!(paired.constraints[0].other, [parent("owner"), parent("code")]);
+        let unpaired = base.clone().with_constraints(vec![fk(false)]);
+        assert_eq!(unpaired.constraints[0].other, [parent("code"), parent("owner")]);
+        // An unpaired key serializes as before, so its fingerprint is unchanged.
+        assert!(!serde_json::to_string(&unpaired.constraints).unwrap().contains("paired"));
+        assert_ne!(paired.fingerprint, unpaired.fingerprint);
+        assert_eq!(serde_json::from_slice::<Snapshot>(&serde_json::to_vec(&paired).unwrap()).unwrap(), paired);
     }
     #[test]
     fn user_routines_are_canonical() {
