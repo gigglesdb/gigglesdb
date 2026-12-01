@@ -1863,7 +1863,7 @@ pub(crate) mod tests {
                     application_name: "nunya".into(),
                     connect_timeout_ms: 100,
                 },
-                lowering: crate::dialect::pg::PgLowering,
+                lowering: crate::dialect::pg::DiscoveryPgLowering { schema_discovery: false },
                 codec: StandardCodec,
                 clock: Arc::new(|| 100),
                 cancel_map: Mutex::new(Default::default()),
@@ -3620,6 +3620,34 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn schema_discovery_is_gated_in_simple_and_extended_paths() {
+        for enabled in [false, true] {
+            for sql in ["SELECT table_name FROM information_schema.tables", "SELECT column_name, data_type FROM information_schema.columns", "SELECT column_default FROM information_schema.columns", "SELECT relname FROM \"pg_catalog.pg_class\"", "SELECT value FROM items"] {
+                let mut f = Fixture::new();
+                Arc::get_mut(&mut f.ctx).unwrap().lowering.schema_discovery = enabled;
+                let allowed = sql == "SELECT value FROM items" || (enabled && !sql.contains("column_default") && !sql.contains('"'));
+                let mut s = f.session();
+                let out = s.frontend(Frontend::Query(sql.into()));
+                assert_eq!(!out.upstream.is_empty(), allowed, "simple: {sql} enabled={enabled}");
+                let mut s = f.session();
+                let out = s.frontend(Frontend::Parse { name: "s".into(), query: sql.into(), param_types: vec![] });
+                assert_eq!(!out.upstream.is_empty(), allowed, "parse: {sql} enabled={enabled}");
+                if allowed {
+                    s.backend(Backend::ParseComplete);
+                    let out = s.frontend(Frontend::Describe { kind: b'S', name: "s".into() });
+                    assert!(!out.upstream.is_empty());
+                    s.backend(Backend::ParameterDescription(vec![]));
+                    s.backend(Backend::RowDescription((0..if sql.contains("column_name") { 2 } else { 1 }).map(|_| field()).collect()));
+                    let out = s.frontend(Frontend::Bind { portal: "p".into(), statement: "s".into(), param_formats: vec![], params: vec![], result_formats: vec![] });
+                    assert!(!out.upstream.is_empty());
+                    s.backend(Backend::BindComplete);
+                    let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+                    assert!(!out.upstream.is_empty());
+                }
+            }
+        }
+    }
     #[test]
     fn numeric_literal_splice_with_real_lowering() {
         let f = Fixture::new();

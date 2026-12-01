@@ -1,7 +1,7 @@
 //! Shared, reloadable gateway state and data-free counters.
 use super::upstream::UpstreamConfig;
 use crate::{
-    dialect::pg::PgLowering,
+    dialect::pg::DiscoveryPgLowering,
     error::{NyCode, Refusal},
     policy::Policy,
     readlog::ReadLog,
@@ -92,7 +92,7 @@ pub struct GatewayContext {
     /// Upstream connection settings.
     pub upstream: UpstreamConfig,
     /// SQL lowering implementation.
-    pub lowering: PgLowering,
+    pub lowering: DiscoveryPgLowering,
     /// Token codec.
     pub codec: StandardCodec,
     /// Millisecond Unix clock.

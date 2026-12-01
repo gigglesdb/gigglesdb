@@ -20,6 +20,7 @@ pub(crate) struct Diff {
     pub(crate) restart_only: Vec<&'static str>,
 }
 const RESTART_ONLY: &[&str] = &[
+    "schema_discovery",
     "kubernetes.peer",
     "policy_store",
     "policy_store_kubernetes",
@@ -84,6 +85,7 @@ pub(crate) fn classify(running: &Config, new: &Config) -> Diff {
         search_path: a_search_path,
         snapshot_refresh_ms: a_snapshot_refresh_ms,
         policy_watch_ms: a_policy_watch_ms,
+        schema_discovery: a_schema_discovery,
         allow_plaintext: a_allow_plaintext,
         tls: a_tls,
         upstream: a_upstream,
@@ -121,6 +123,7 @@ pub(crate) fn classify(running: &Config, new: &Config) -> Diff {
         search_path: b_search_path,
         snapshot_refresh_ms: b_snapshot_refresh_ms,
         policy_watch_ms: b_policy_watch_ms,
+        schema_discovery: b_schema_discovery,
         allow_plaintext: b_allow_plaintext,
         tls: b_tls,
         upstream: b_upstream,
@@ -148,6 +151,7 @@ pub(crate) fn classify(running: &Config, new: &Config) -> Diff {
     changed!(restart_only, "policy_owner", a_file_policy_routes != b_file_policy_routes);
     changed!(restart_only, "readlog", a_policy_settings.readlog != b_policy_settings.readlog);
     changed!(restart_only, "snapshot_max_age_ms", a_policy_settings.snapshot_max_age_ms != b_policy_settings.snapshot_max_age_ms);
+    changed!(restart_only, "schema_discovery", a_schema_discovery != b_schema_discovery);
     changed!(restart_only, "listen", a_listen != b_listen);
     changed!(
         restart_only,
@@ -331,6 +335,7 @@ pub(crate) fn copy_config(c: &Config) -> Config {
         search_path: c.search_path.clone(),
         snapshot_refresh_ms: c.snapshot_refresh_ms,
         policy_watch_ms: c.policy_watch_ms,
+        schema_discovery: c.schema_discovery,
         allow_plaintext: c.allow_plaintext,
         tls: c.tls.clone(),
         upstream: c.upstream_config(),

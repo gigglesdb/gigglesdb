@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     dialect::{
-        googlesql::lower_gsql,
+        googlesql::lower_gsql_with_discovery,
         spanner_struct::{self, ValuePosition},
     },
     error::{NyCode, Refusal},
@@ -54,6 +54,8 @@ pub enum SpannerUpstream {
 }
 /// Shared resources for native Spanner requests.
 pub struct SpannerContext {
+    /// Enable the names-only schema discovery subset.
+    pub schema_discovery: bool,
     /// Shared policy revision release fence.
     pub fence: Arc<crate::policy::RevisionFence>,
     /// Optional per-pod serving deadline.
@@ -1087,7 +1089,7 @@ impl NunyaSpanner {
     ) -> Result<SqlPlan, Status> {
         let (hints, _) = crate::dialect::spanner_hints::Hints::gsql(sql).map_err(status)?;
         if hints.requires_write() { self.admit_write(who)?; }
-        let (stmt, names) = lower_gsql(sql, snapshot, policy).map_err(status)?;
+        let (stmt, names) = lower_gsql_with_discovery(sql, snapshot, policy, self.ctx.schema_discovery).map_err(status)?;
         let mut plan = check(&stmt, policy, snapshot).map_err(status)?;
 
         if plan.tokenize.is_none()
@@ -2991,10 +2993,12 @@ mod tests {
             };
             session_request(value, id, "password")
         }
-        async fn new() -> Self {
-            Self::with_log(Box::new(StdoutLog)).await
+        async fn new() -> Self { Self::with_discovery(false).await }
+        async fn with_discovery(schema_discovery: bool) -> Self {
+            Self::with_log_discovery(Box::new(StdoutLog), schema_discovery).await
         }
-        async fn with_log(readlog: Box<dyn ReadLog>) -> Self {
+        async fn with_log(readlog: Box<dyn ReadLog>) -> Self { Self::with_log_discovery(readlog, false).await }
+        async fn with_log_discovery(readlog: Box<dyn ReadLog>, schema_discovery: bool) -> Self {
             let fake = Arc::new(Fake::default());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -3066,6 +3070,7 @@ mod tests {
             )
             .unwrap();
             let ctx = Arc::new(SpannerContext {
+            schema_discovery,
                 fence: Default::default(),
                 serving_gate: None,
                 authority: runtime.authority.clone(),
@@ -5988,8 +5993,18 @@ mod tests {
         assert_eq!(forwarded.params.as_ref().unwrap().fields["v"], text("private@example.com"));
     }
     #[tokio::test]
-    async fn catalog_read_forwards_original_sql_and_plain_object_names() {
+    async fn schema_discovery_default_off_blocks_unary_and_streaming() {
         let f = Fixture::new().await;
+        for sql in ["SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES", "@{SCAN_METHOD=ROW} SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES"] {
+            let req = f.query(sql).await;
+            assert!(f.svc.execute_sql(f.request(req.clone(), "alice")).await.is_err());
+            assert!(f.svc.execute_streaming_sql(f.request(req, "alice")).await.is_err());
+        }
+        assert!(f.fake.seen.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn catalog_read_forwards_original_sql_and_plain_object_names() {
+        let f = Fixture::with_discovery(true).await;
         *f.fake.json_result.lock().unwrap() = Some(ResultSet {
             metadata: Some(ResultSetMetadata { row_type: Some(StructType { fields: vec![struct_type::Field { name: "TABLE_NAME".into(), r#type: Some(Type { code: TypeCode::String as i32, ..Default::default() }) }] }), ..Default::default() }),
             rows: vec![ListValue { values: vec![text("records")] }], ..Default::default()

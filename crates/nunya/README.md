@@ -273,11 +273,11 @@ a statement with NY004. Plain PostgreSQL routes also refuse `/*@ ... */` hints;
 ordinary comments remain accepted. See [SQL support](site/docs/sql.html#spanner-hints)
 and the [pre-existing ordering residual](site/docs/limitations.html#spanner-ordering).
 
-Native GoogleSQL supports SELECT over a fixed names-only INFORMATION_SCHEMA
-subset. List columns explicitly: stars, expression/option/definition columns,
-user-data joins, writes, and SPANNER_SYS are refused. Object names are not hidden
-by policy. Spanner PostgreSQL metadata remains refused. See the [view and column
-allowlist](site/docs/sql.html#information-schema).
+Catalog discovery defaults to off on every route. Set top-level
+`schema_discovery = true` and restart for the fixed names/structure subset.
+Object names visible to the upstream identity are not hidden by column policy.
+PostgreSQL, Spanner PostgreSQL and native GoogleSQL have deliberately limited
+query grammars; see [supported queries and migration](docs/schema-discovery.md).
 
 Protected variable-length text uses authenticated v2 padding with a default 32-byte
 minimum power-of-two payload bucket and a 254 UTF-8 byte input cap. Per-domain

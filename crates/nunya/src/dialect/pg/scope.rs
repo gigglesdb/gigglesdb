@@ -193,6 +193,7 @@ impl State<'_> {
                         r.alias.as_ref(),
                     );
                 }
+                if matches!(r.schemaname.as_str(), "pg_catalog" | "information_schema" | "spanner_sys") || (r.schemaname.is_empty() && r.relname.starts_with("pg_")) { return Err(refuse()); }
                 let relation = self
                     .snapshot
                     .resolve_relation(

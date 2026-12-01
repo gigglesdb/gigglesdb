@@ -20,6 +20,11 @@ mod select;
 mod tests;
 /// PostgreSQL lowering entry point.
 pub struct PgLowering;
+/// Configured PostgreSQL lowering entry point.
+pub struct DiscoveryPgLowering {
+    /// Permit the closed names-only catalog subset.
+    pub schema_discovery: bool,
+}
 type Result<T> = std::result::Result<T, Refusal>;
 fn refuse() -> Refusal {
     Refusal::new(NyCode::NotAnalysable, "unsupported PostgreSQL syntax")
@@ -257,6 +262,11 @@ impl State<'_> {
     }
 }
 impl Lowering for PgLowering {
+    fn lower(&self, sql: &str, snapshot: &Snapshot, policy: &Policy, types: &[Option<ColumnType>]) -> Result<Vec<ResolvedStatement>> {
+        DiscoveryPgLowering { schema_discovery: false }.lower(sql, snapshot, policy, types)
+    }
+}
+impl Lowering for DiscoveryPgLowering {
     fn lower(
         &self,
         sql: &str,
@@ -264,6 +274,9 @@ impl Lowering for PgLowering {
         policy: &Policy,
         _param_types: &[Option<ColumnType>],
     ) -> Result<Vec<ResolvedStatement>> {
+        if let Some(statement) = crate::dialect::discovery::pg(sql, self.schema_discovery, snapshot.spanner_pg)? {
+            return Ok(vec![statement]);
+        }
         let hints = crate::dialect::spanner_hints::Hints::pg(sql, snapshot.spanner_pg)?;
         let parsed = pg_query::parse(sql, 0).map_err(|_| refuse())?;
         if !hints.is_empty() && parsed.protobuf.stmts.len() != 1 { return Err(refuse()); }

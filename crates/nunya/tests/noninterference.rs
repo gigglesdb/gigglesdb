@@ -122,7 +122,7 @@ async fn gateway(url: &str, side: &str) -> TestResult<Gateway> {
             application_name: "nunya-ni".into(),
             connect_timeout_ms: 10_000,
         },
-        lowering: PgLowering,
+        lowering: nunya::dialect::pg::DiscoveryPgLowering { schema_discovery: false },
         codec: StandardCodec,
         clock: Arc::new(|| 0),
         cancel_map: Mutex::new(HashMap::new()),

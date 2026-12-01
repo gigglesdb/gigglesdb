@@ -246,6 +246,8 @@ pub struct Config {
     pub snapshot_refresh_ms: u64,
     /// Optional policy polling interval in milliseconds.
     pub policy_watch_ms: Option<u64>,
+    /// Enable the fixed names-only catalog query subset (restart required).
+    pub schema_discovery: bool,
     /// Permit inbound plaintext.
     pub allow_plaintext: bool,
     /// Inbound TLS configuration.
@@ -352,7 +354,7 @@ strict_section!(RawConfig,
     _root=>"root_key_file", _state=>"state_dir", _schemas=>"schemas",
     _search=>"search_path", _refresh=>"snapshot_refresh_ms", _snapshot_timeout=>"schema_snapshot_timeout_ms",
     _advertise_host=>"advertise_host", _advertise_port=>"advertise_port",
-    _plaintext=>"allow_plaintext", _tls=>"tls", _upstream=>"upstream", _standing=>"standing", _spanner=>"spanner_native", _management=>"management", _session=>"session");
+    _discovery=>"schema_discovery", _plaintext=>"allow_plaintext", _tls=>"tls", _upstream=>"upstream", _standing=>"standing", _spanner=>"spanner_native", _management=>"management", _session=>"session");
 strict_section!(RawUpstream,
     _dialect=>"dialect", _host=>"host", _port=>"port", _user=>"user", _password=>"password_file",
     _dbname=>"dbname", _tls=>"tls", _ca=>"ca_file", _timeout=>"connect_timeout_ms",
@@ -519,6 +521,7 @@ fn load_config(path: &Path, read_upstream_password: bool) -> Result<Config, Vec<
             "search_path",
             "snapshot_refresh_ms",
             "schema_snapshot_timeout_ms",
+            "schema_discovery",
             "allow_plaintext",
             "tls",
             "upstream",
@@ -568,6 +571,7 @@ fn load_config(path: &Path, read_upstream_password: bool) -> Result<Config, Vec<
         age
     });
     let mut policy_settings = crate::policy::ServicePolicySettings { readlog, snapshot_max_age_ms };
+    let schema_discovery = get(&mut m, "schema_discovery", &mut e).unwrap_or(false);
     let has_upstream = m.contains_key("upstream");
     let listen = get(&mut m, "listen", &mut e)
         .or_else(|| has_upstream.then_some(SocketAddr::from(([127, 0, 0, 1], 6432))));
@@ -916,6 +920,7 @@ fn load_config(path: &Path, read_upstream_password: bool) -> Result<Config, Vec<
         schema_snapshot_timeout_ms,
         snapshot_refresh_ms,
         policy_watch_ms,
+        schema_discovery,
         allow_plaintext,
         tls,
         standing,
@@ -1131,6 +1136,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn schema_discovery_is_explicit_boolean_and_restart_only() {
+        let f = Fixture::new();
+        let off = f.load(EXAMPLE).unwrap();
+        assert!(!off.schema_discovery);
+        let on = f.load(&format!("schema_discovery = true\n{EXAMPLE}")).unwrap();
+        assert!(on.schema_discovery);
+        let diff = crate::config_reload::classify(&off, &on);
+        assert!(diff.restart_only.contains(&"schema_discovery"));
+        assert!(f.load(&format!("schema_discovery = \"names\"\n{EXAMPLE}")).is_err());
     }
     const EXAMPLE: &str = r#"
 listen = "127.0.0.1:6432"

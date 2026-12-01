@@ -2310,6 +2310,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let ctx = Arc::new(SpannerContext {
+            schema_discovery: false,
             fence: Default::default(),
                 serving_gate: None,
             authority: runtime.authority.clone(),
@@ -2453,7 +2454,7 @@ pub(crate) mod tests {
                 password: zeroize::Zeroizing::new(String::new()), dbname: "unused".into(),
                 tls: crate::pgwire::upstream::UpstreamTls::Disable, application_name: "nunya".into(), connect_timeout_ms: 100,
             },
-            lowering: crate::dialect::pg::PgLowering,
+            lowering: crate::dialect::pg::DiscoveryPgLowering { schema_discovery: false },
             codec: crate::token::StandardCodec, clock: Arc::new(|| 0), cancel_map: Mutex::new(Default::default()),
             metrics: Metrics::default(), tls: Arc::new(std::sync::RwLock::new(None)), allow_plaintext: true,
         });

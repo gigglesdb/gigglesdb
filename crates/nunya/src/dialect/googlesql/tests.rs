@@ -162,7 +162,7 @@ fn refusals() {
             NyCode::NotAnalysable
         )
     }
-    assert_eq!(lower_gsql("SELECT * FROM INFORMATION_SCHEMA.TABLES", &s, &p).unwrap_err().code, NyCode::MaskedExpression);
+    assert_eq!(lower_gsql("SELECT * FROM INFORMATION_SCHEMA.TABLES", &s, &p).unwrap_err().code, NyCode::NotAnalysable);
     assert_eq!(
         lower("CREATE TABLE x (a INT64)").kind,
         StatementKind::Refused(NyCode::StatementNotAllowed)

@@ -1176,6 +1176,7 @@ async fn run_inner(mut config: Config, #[cfg(feature = "kubernetes")] election_t
         let route_hub = hub.clone();
         let rx = rx.clone();
         let refresh_period = transports.spanner_period.subscribe();
+        let schema_discovery = config.schema_discovery;
         routes.spawn(async move {
             crate::spanner_serve::run_spanner_with_hub(
                 &section,
@@ -1183,6 +1184,7 @@ async fn run_inner(mut config: Config, #[cfg(feature = "kubernetes")] election_t
                 root_key,
                 state,
                 readlog,
+                schema_discovery,
                 Some(route_hub),
                 Some(refresh_period),
                 tls,
@@ -1328,7 +1330,7 @@ async fn run_postgres(
         upstream: config
             .upstream_config()
             .ok_or("PostgreSQL route unavailable")?,
-        lowering: crate::dialect::pg::PgLowering,
+        lowering: crate::dialect::pg::DiscoveryPgLowering { schema_discovery: config.schema_discovery },
         codec: crate::token::StandardCodec,
         clock: Arc::new(now),
         cancel_map: Mutex::new(HashMap::new()),

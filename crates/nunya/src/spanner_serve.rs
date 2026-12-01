@@ -153,7 +153,7 @@ pub async fn run_spanner(
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     run_spanner_with_hub(
-        section, policy, root_key, state, readlog, None, None, tls, shutdown,
+        section, policy, root_key, state, readlog, false, None, None, tls, shutdown,
     )
     .await
 }
@@ -164,6 +164,7 @@ pub(crate) async fn run_spanner_with_hub(
     root_key: RootKey,
     state: RouteState,
     readlog: Box<dyn ReadLog>,
+    schema_discovery: bool,
     hub: Option<Arc<crate::reload::Hub>>,
     refresh_period: Option<tokio::sync::watch::Receiver<u64>>,
     tls: Option<crate::pgwire::context::ReloadableTls>,
@@ -198,6 +199,7 @@ pub(crate) async fn run_spanner_with_hub(
             Arc::new(crate::policy::effective::served_policy(&declared, &snapshot, &Default::default()))
         } else { policy };
         let ctx = Arc::new(SpannerContext {
+            schema_discovery,
             fence: Default::default(),
             serving_gate: hub.as_ref().and_then(|h| h.serving_gate.clone()),
             authority: state.authority,

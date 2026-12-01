@@ -13,7 +13,7 @@ pub(super) fn is_system(schema: &str) -> bool {
 
 // Deliberately enumerate every column. Upstream additions cannot widen a query.
 // Source: https://docs.cloud.google.com/spanner/docs/information-schema
-pub(super) const VIEWS: &[(&str, &str)] = &[
+pub(crate) const VIEWS: &[(&str, &str)] = &[
     ("SCHEMATA", "CATALOG_NAME SCHEMA_NAME"),
     (
         "TABLES",
@@ -68,10 +68,6 @@ pub(super) const VIEWS: &[(&str, &str)] = &[
         "CHANGE_STREAM_COLUMNS",
         "CHANGE_STREAM_CATALOG CHANGE_STREAM_SCHEMA CHANGE_STREAM_NAME TABLE_CATALOG TABLE_SCHEMA TABLE_NAME COLUMN_NAME",
     ),
-    (
-        "SPANNER_STATISTICS",
-        "CATALOG_NAME SCHEMA_NAME PACKAGE_NAME",
-    ),
 ];
 
 pub(super) fn relation(table: &str) -> Option<Relation> {
@@ -105,13 +101,16 @@ pub(super) fn relation(table: &str) -> Option<Relation> {
 mod tests {
     use super::*;
     use crate::{
-        dialect::{Lowering, googlesql::lower_gsql, pg::PgLowering},
+        dialect::{Lowering, googlesql::lower_gsql_with_discovery, pg::PgLowering},
         error::NyCode,
         ir::{Label, OutputRewrite, check::check},
         policy::{Policy, ReadLogSink, Treatment},
         schema::{ColumnRef, Snapshot},
     };
 
+    fn lower_gsql(sql: &str, s: &Snapshot, p: &Policy) -> Result<(crate::ir::ResolvedStatement, Vec<String>), crate::error::Refusal> {
+        lower_gsql_with_discovery(sql, s, p, true)
+    }
     fn fixture() -> (Snapshot, Policy) {
         let relation = Relation {
             schema: "".into(),
@@ -192,15 +191,11 @@ mod tests {
         assert_eq!(statement.outputs[0].label, Label::Plain);
     }
     #[test]
-    fn catalog_queries_aliases_ctes_joins_and_plain_parameters_are_supported() {
+    fn catalog_queries_aliases_and_plain_parameters_are_supported() {
         let (s, p) = fixture();
         for sql in [
             "SELECT table_name FROM information_schema.tables WHERE table_schema=@schema ORDER BY table_name LIMIT 2",
             "SELECT t.TABLE_NAME FROM `INFORMATION_SCHEMA.TABLES` t",
-            "SELECT t.TABLE_NAME,c.COLUMN_NAME FROM INFORMATION_SCHEMA.TABLES t JOIN INFORMATION_SCHEMA.COLUMNS c ON t.TABLE_NAME=c.TABLE_NAME",
-            "WITH c AS (SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES) SELECT TABLE_NAME FROM c",
-            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES UNION ALL SELECT TABLE_NAME FROM INFORMATION_SCHEMA.COLUMNS",
-            "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES",
         ] {
             let statement = lower_gsql(sql, &s, &p)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
@@ -214,8 +209,6 @@ mod tests {
         for sql in [
             "SELECT * FROM INFORMATION_SCHEMA.TABLES",
             "SELECT t.* FROM INFORMATION_SCHEMA.TABLES t",
-            "SELECT * FROM (SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES) t",
-            "WITH c AS (SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES) SELECT c.* FROM c",
             "SELECT COLUMN_DEFAULT FROM INFORMATION_SCHEMA.COLUMNS",
             "SELECT GENERATION_EXPRESSION FROM INFORMATION_SCHEMA.COLUMNS",
             "SELECT ON_UPDATE_EXPRESSION FROM INFORMATION_SCHEMA.COLUMNS",

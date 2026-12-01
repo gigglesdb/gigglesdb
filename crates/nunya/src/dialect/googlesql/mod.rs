@@ -15,7 +15,7 @@ use sqlparser::{
     tokenizer::{Token, TokenWithSpan, Tokenizer, Word},
 };
 use std::collections::{BTreeMap, BTreeSet};
-mod catalog;
+pub(crate) mod catalog;
 mod expr;
 mod json_extract;
 mod query;
@@ -47,6 +47,7 @@ struct State<'a> {
     sql: &'a str,
     hints: crate::dialect::spanner_hints::Hints,
     catalog_read: bool,
+    schema_discovery: bool,
     user_read: bool,
     json_outputs: Vec<(usize, OutputRewrite)>,
     json_inputs: Vec<InputRewrite>,
@@ -158,9 +159,14 @@ pub fn lower_gsql(
     snapshot: &Snapshot,
     policy: &Policy,
 ) -> Result<(ResolvedStatement, Vec<String>)> {
+    lower_gsql_with_discovery(sql, snapshot, policy, false)
+}
+/// Lower with explicit permission for the closed names-only catalog subset.
+pub fn lower_gsql_with_discovery(sql: &str, snapshot: &Snapshot, policy: &Policy, schema_discovery: bool) -> Result<(ResolvedStatement, Vec<String>)> {
     let (hints, blanked_sql) = crate::dialect::spanner_hints::Hints::gsql(sql)?;
     // Both analysis passes retain byte offsets and line/column locations in sql.
     let (analysis_sql, sequence_calls) = normalize_sequences(&blanked_sql)?;
+    let catalog_grammar = crate::dialect::discovery::gsql(&analysis_sql, schema_discovery)?;
     let (parsed, then_return) = match Parser::parse_sql(&BigQueryDialect {}, &analysis_sql) {
         Ok(parsed) => (parsed, false),
         Err(_) => {
@@ -240,7 +246,7 @@ pub fn lower_gsql(
         }
     }
     let mut s = State {
-        sql, hints, catalog_read: false, user_read: false, json_outputs: vec![], json_inputs: vec![],
+        sql, hints, schema_discovery, catalog_read: false, user_read: false, json_outputs: vec![], json_inputs: vec![],
         snapshot,
         policy,
         stmt: ResolvedStatement {
@@ -268,7 +274,7 @@ pub fn lower_gsql(
         sequence_calls,
     };
     s.statement(&parsed[0])?;
-    if s.catalog_read && (s.user_read || s.stmt.kind != StatementKind::Select) { return Err(refuse()); }
+    if s.catalog_read && (!catalog_grammar || s.user_read || s.stmt.kind != StatementKind::Select) { return Err(refuse()); }
     s.hints.finish(&s.json_inputs)?;
     if !s.json_outputs.is_empty() || !s.json_inputs.is_empty() {
         if s.stmt.kind != StatementKind::Select { return Err(refuse()); }
@@ -373,6 +379,7 @@ impl State<'_> {
         };
         if catalog::is_system(schema) { return Err(refuse()); }
         if catalog::is_schema(schema) {
+            if !self.schema_discovery { return Err(refuse()); }
             if self.user_read { return Err(refuse()); }
             self.catalog_read = true;
             return catalog::relation(table).ok_or_else(refuse);

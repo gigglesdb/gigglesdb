@@ -4,6 +4,7 @@ use crate::{
 };
 /// GoogleSQL lowering support.
 pub mod googlesql;
+pub(crate) mod discovery;
 /// PostgreSQL lowering support.
 pub mod pg;
 /// Spanner struct support.
