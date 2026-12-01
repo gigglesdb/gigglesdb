@@ -666,8 +666,11 @@ impl Hub {
             configured.push((route.clone(), index));
         }
         let first = units.first().ok_or("route policy unavailable")?;
-        let sink =
-            crate::readlog::open_sink(&first.policy.readlog).map_err(|_| "read log unavailable")?;
+        let limiter = Arc::new(crate::readlog::Limiter::new(
+            Arc::new(crate::readlog::SystemClock::new()), &first.policy.readlog,
+        ));
+        let sink = crate::readlog::open_sink(&first.policy.readlog, &limiter)
+            .map_err(|_| "read log unavailable")?;
         Ok(Arc::new(Self {
             serving_gate: None,
             #[cfg(feature = "kubernetes")]
@@ -678,6 +681,7 @@ impl Hub {
                 Arc::new(RwLock::new(sink)),
                 Arc::new(RwLock::new(crate::serve::Revisions::default())),
                 Arc::new(AtomicBool::new(true)),
+                limiter,
             ),
             state: Mutex::new(State { units, configured }),
             store: RwLock::new(None),
@@ -1040,6 +1044,7 @@ impl Hub {
             self.log.0.clone(),
             state.units[state.unit(route.as_str())?].revisions.clone(),
             self.log.2.clone(),
+            self.log.3.clone(),
         ))
     }
     /// Return the serving route's fence for management release waiting.
@@ -1180,7 +1185,7 @@ impl Hub {
             }
             let replacement = if readlog_key(&policy.readlog) != readlog_key(&s.policy.readlog) {
                 Some(
-                    crate::readlog::open_sink(&policy.readlog)
+                    crate::readlog::open_sink(&policy.readlog, &self.log.3)
                         .map_err(|_| "read log unavailable")?,
                 )
             } else {
@@ -1224,7 +1229,7 @@ impl Hub {
                 .map_err(|_| "revision lock unavailable")?;
             let revision = digest.as_ref().ok_or("policy digest unavailable")?;
             if let Some(replacement) = replacement {
-                *log = replacement;
+                self.log.install(&mut log, replacement, &policy.readlog);
             }
             for ((current, compiled), route) in policies.iter_mut().zip(&compiled).zip(&s.routes) {
                 let old = (*current).clone();
@@ -1349,6 +1354,8 @@ impl Hub {
                 );
             }
         }
+        drop(s);
+        values.extend(self.log.metrics());
         values
     }
     /// Reload every unit manually, or just changed units after watcher debounce.
@@ -1491,11 +1498,15 @@ pub(crate) mod tests {
             activation_tracker: RwLock::new(None),
             #[cfg(feature = "kubernetes")]
             peer_bindings: RwLock::new(None),
-            log: ReloadableLog(
-                Arc::new(RwLock::new(crate::readlog::open_sink(&p.readlog).unwrap())),
-                Arc::new(RwLock::new(crate::serve::Revisions::default())),
-                Arc::new(AtomicBool::new(true)),
-            ),
+            log: {
+                let limiter = Arc::new(crate::readlog::Limiter::new(Arc::new(crate::readlog::SystemClock::new()), &p.readlog));
+                ReloadableLog(
+                    Arc::new(RwLock::new(crate::readlog::open_sink(&p.readlog, &limiter).unwrap())),
+                    Arc::new(RwLock::new(crate::serve::Revisions::default())),
+                    Arc::new(AtomicBool::new(true)),
+                    limiter,
+                )
+            },
             state: Mutex::new(State {
                 units: vec![Unit {
                     identity: PathBuf::new(),
@@ -1530,6 +1541,55 @@ pub(crate) mod tests {
             watch_ms: None,
             service: crate::policy::ServicePolicySettings::default(),
         }
+    }
+    #[test]
+    fn readlog_reload_mid_flood_keeps_buckets() {
+        use crate::readlog::ReadLog;
+        let dir = std::env::temp_dir().join(format!("readlog-reload-{}", crate::token::SessionId::random().to_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = |name: &str, burst: u64| ReadLogSink::File {
+            path: dir.join(name),
+            max_bytes: 1 << 30,
+            max_files: 2,
+            limits: crate::policy::ReadLogLimits {
+                refusal_burst_bytes: burst, refusal_bytes_per_second: 1, ..Default::default()
+            },
+        };
+        let h = hub();
+        let mut first = policy();
+        first.readlog = sink("first.log", 1000);
+        h.apply(0, Ok(document(first)), Some("R1".into())).unwrap();
+        let log = h.route_log(&id("postgres")).unwrap();
+        let refused = crate::readlog::ReadLogRecord {
+            ts_unix_ms: now(), principal: crate::token::PrincipalId([1; 16]),
+            session: crate::token::SessionId([2; 16]), scope: crate::token::ScopeId([3; 16]),
+            connection: None, credential_id: None, route: "postgres".into(), policy_revision: None,
+            config_revision: None, statement_fingerprint: "fp".into(), statement: "SELECT secret FROM api_keys".into(),
+            outcome: crate::readlog::Outcome::Refused(crate::error::NyCode::MaskedExpression),
+            rows: 0, tokens_released: vec![],
+        };
+        for _ in 0..50 {
+            log.write(&refused).unwrap();
+        }
+        let mut second = policy();
+        second.readlog = sink("second.log", 2000);
+        h.apply(0, Ok(document(second)), Some("R2".into())).unwrap();
+        for _ in 0..50 {
+            log.write(&refused).unwrap();
+        }
+        let lines = |name: &str| -> Vec<serde_json::Value> {
+            std::fs::read_to_string(dir.join(name)).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        };
+        let first = lines("first.log");
+        let written = first.iter().filter(|r| r["kind"] == "statement").count() as u64;
+        let summary = first.iter().find(|r| r["kind"] == "refusals_suppressed").expect("summary flushed at swap");
+        assert_eq!(written + summary["suppressed"].as_u64().unwrap(), 50);
+        // The bucket emptied before the swap stays empty after it.
+        assert!(lines("second.log").is_empty());
+        assert!(h.metrics().contains(&("nunya_readlog_refusals_suppressed_total".into(), 50 - written + 50)));
+        drop(log);
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn serving_gate_controls_readiness() {
@@ -1965,7 +2025,14 @@ pub(crate) mod tests {
         }).collect();
         drop(state);
         assert_eq!(h.status(), expected);
-        assert_eq!(h.metrics().len(), 6);
+        // Six per-route policy counters plus the four shared read-log counters.
+        assert_eq!(h.metrics().len(), 10);
+        for name in [
+            "nunya_readlog_refusals_suppressed_total", "nunya_readlog_quota_refusals_total",
+            "nunya_readlog_retention_overflow_total", "nunya_readlog_full",
+        ] {
+            assert!(h.metrics().contains(&(name.into(), 0)), "{name}");
+        }
         for name in ["a", "b"] {
             assert!(
                 h.metrics()
@@ -2139,7 +2206,7 @@ pub(crate) mod tests {
             data_encoding::HEXLOWER.encode(&nonce)
         ));
         let mut bad_log = policy();
-        bad_log.readlog = ReadLogSink::File {
+        bad_log.readlog = ReadLogSink::File { limits: Default::default(),
             path: missing_parent.join("readlog"),
             max_bytes: 1024,
             max_files: 10,
@@ -2238,7 +2305,7 @@ pub(crate) mod tests {
         assert!(body.contains("route=spanner-native "));
         let mut new = policy();
         new.snapshot_max_age_ms = 123;
-        new.readlog = ReadLogSink::File {
+        new.readlog = ReadLogSink::File { limits: Default::default(),
             path: dir.join("audit.log"),
             max_bytes: 1024,
             max_files: 10,
@@ -2541,7 +2608,7 @@ pub(crate) mod tests {
         std::fs::write(&files.a, "version=2\ndefault='tokenize'\n[[link]]\nfields=['public.customers.email','public.customers.other']\n").unwrap();
         let audit = files.dir.join("restart-audit.jsonl");
         let hub = Hub::new(&[(id("a"), files.a.clone())], None,
-            crate::policy::ServicePolicySettings { readlog: Some(ReadLogSink::File { path: audit.clone(), max_bytes: 1000000, max_files: 10 }), ..Default::default() }).unwrap();
+            crate::policy::ServicePolicySettings { readlog: Some(ReadLogSink::File { limits: Default::default(), path: audit.clone(), max_bytes: 1000000, max_files: 10 }), ..Default::default() }).unwrap();
         let store = binding_store(&files); hub.set_store(store.clone()).unwrap();
         let authority = Authority::load(store.clone(), SessionLimits::default()).unwrap();
         assert_eq!(authority.session(session.id).unwrap().state, SessionState::Active);

@@ -92,8 +92,12 @@ async fn session_worked_example() {
         path: dir.join("read.log"),
         max_bytes: 1_000_000,
         max_files: 10,
+        limits: Default::default(),
     };
-    let log = nunya::readlog::open_sink(&policy.readlog).unwrap();
+    let limiter = nunya::readlog::Limiter::new(
+        std::sync::Arc::new(nunya::readlog::SystemClock::new()), &policy.readlog,
+    );
+    let log = nunya::readlog::open_sink(&policy.readlog, &limiter).unwrap();
     let listen = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

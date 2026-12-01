@@ -321,6 +321,10 @@ impl Session {
                 })
             })
     }
+    /// A principal over its read-log quota, or a full read log, runs no new statement.
+    fn admit_readlog(&self) -> Result<(), Refusal> {
+        self.ctx.readlog.admit(&self.principal, self.ctx.route.as_str())
+    }
     fn ready(&self) -> Backend {
         Backend::ReadyForQuery(if self.aborted && self.status != b'I' {
             b'E'
@@ -456,7 +460,12 @@ impl Session {
             {
                 return Err(failure(NyCode::SchemaStale));
             }
-            let statements = match self.ctx.lowering.lower(sql, &snapshot, &policy, &[]) {
+            let lowered = self.ctx.lowering.lower(sql, &snapshot, &policy, &[]);
+            // Transaction end releases no data, so an over-quota principal can still end cleanly.
+            if !lowered.as_ref().is_ok_and(|s| !s.is_empty() && s.iter().all(|s| ends_transaction(&s.kind))) {
+                self.admit_readlog()?;
+            }
+            let statements = match lowered {
                 Ok(s) => s,
                 Err(_) if self.aborted => return Ok(None),
                 Err(e) => return Err(e),
@@ -907,6 +916,17 @@ fn writes(kind: &StatementKind) -> bool {
         | StatementKind::Tokenize { .. }
         | StatementKind::Refused(_) => false,
     }
+}
+/// Statements that end a transaction or savepoint: they release no data, so the read-log
+/// quota never refuses them.
+fn ends_transaction(kind: &StatementKind) -> bool {
+    matches!(
+        kind,
+        StatementKind::Commit
+            | StatementKind::Rollback
+            | StatementKind::RollbackToSavepoint
+            | StatementKind::ReleaseSavepoint
+    )
 }
 fn recovery(kind: &StatementKind) -> bool {
     matches!(
@@ -1696,8 +1716,15 @@ pub(crate) mod tests {
         records: Arc<Mutex<Vec<(u64, usize)>>>,
         identities: Arc<Mutex<Vec<ReadLogRecord>>>,
         lifecycle: Arc<Mutex<Vec<LifecycleRecord>>>,
+        quota_empty: Arc<AtomicBool>,
     }
     impl ReadLog for Audit {
+        fn admit(&self, _: &PrincipalId, _: &str) -> Result<(), Refusal> {
+            if self.quota_empty.load(Ordering::Relaxed) {
+                return Err(Refusal::new(NyCode::ReadLogUnavailable, crate::readlog::limit::READLOG_QUOTA));
+            }
+            Ok(())
+        }
         fn write_lifecycle(&self, r: &LifecycleRecord) -> Result<(), Refusal> {
             if self.fail.load(Ordering::Relaxed) {
                 return Err(failure(NyCode::ReadLogUnavailable));
@@ -1729,6 +1756,7 @@ pub(crate) mod tests {
         records: Arc<Mutex<Vec<(u64, usize)>>>,
         identities: Arc<Mutex<Vec<ReadLogRecord>>>,
         lifecycle: Arc<Mutex<Vec<LifecycleRecord>>>,
+        quota_empty: Arc<AtomicBool>,
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -1795,6 +1823,7 @@ pub(crate) mod tests {
             let records = Arc::new(Mutex::new(vec![]));
             let identities = Arc::new(Mutex::new(vec![]));
             let lifecycle = Arc::new(Mutex::new(vec![]));
+            let quota_empty = Arc::new(AtomicBool::new(false));
             let allowed_records = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let runtime = crate::state::runtime::StateRuntime::open(
                 &dir.join("state"),
@@ -1821,6 +1850,7 @@ pub(crate) mod tests {
                     records: records.clone(),
                     identities: identities.clone(),
                     lifecycle: lifecycle.clone(),
+                    quota_empty: quota_empty.clone(),
                 }),
                 upstream: UpstreamConfig {
                     host: "unused".into(),
@@ -1849,6 +1879,7 @@ pub(crate) mod tests {
                 records,
                 identities,
                 lifecycle,
+                quota_empty,
             }
         }
         fn session(&self) -> Session {
@@ -2647,6 +2678,67 @@ pub(crate) mod tests {
         assert!(out.close);
         assert!(out.upstream.is_empty());
         assert_eq!(out.client.len(), 1);
+    }
+    #[test]
+    fn read_log_quota_refuses_statements_before_they_run() {
+        let f = Fixture::new();
+        let mut s = f.session();
+        assert_eq!(s.frontend(Frontend::Query("SELECT 1".into())).upstream.len(), 1);
+        f.quota_empty.store(true, Ordering::Relaxed);
+        let mut s = f.session();
+        let out = s.frontend(Frontend::Query("SELECT 1".into()));
+        assert!(out.upstream.is_empty());
+        assert_eq!(code(&out), "NY009");
+        let Backend::ErrorResponse(fields) = &out.client[0] else { panic!("expected error") };
+        assert!(fields.contains(&(b'M', crate::readlog::limit::READLOG_QUOTA.into())));
+        assert!(!out.close);
+        assert!(matches!(
+            f.identities.lock().unwrap().last().unwrap().outcome,
+            Outcome::Refused(NyCode::ReadLogUnavailable)
+        ));
+    }
+    #[test]
+    fn read_log_quota_still_lets_a_principal_end_its_transaction() {
+        let f = Fixture::new();
+        let mut s = f.session();
+        s.status = b'T';
+        f.quota_empty.store(true, Ordering::Relaxed);
+        for (sql, tag) in [
+            ("ROLLBACK", "ROLLBACK"),
+            ("ABORT", "ROLLBACK"),
+            ("ROLLBACK TO SAVEPOINT a", "ROLLBACK"),
+            ("RELEASE SAVEPOINT a", "RELEASE"),
+            ("COMMIT", "COMMIT"),
+            ("END", "COMMIT"),
+        ] {
+            let out = s.frontend(Frontend::Query(sql.into()));
+            assert!(matches!(&out.upstream[..], [Frontend::Query(q)] if q == sql), "{sql}");
+            assert!(matches!(
+                f.identities.lock().unwrap().last().unwrap().outcome,
+                Outcome::Allowed
+            ));
+            s.backend(Backend::CommandComplete(tag.into()));
+            s.backend(Backend::ReadyForQuery(b'T'));
+        }
+        for sql in ["SELECT value FROM items", "COMMIT; SELECT value FROM items", "BEGIN"] {
+            let out = s.frontend(Frontend::Query(sql.into()));
+            assert!(out.upstream.is_empty(), "{sql}");
+            assert_eq!(code(&out), "NY009", "{sql}");
+        }
+        // Extended protocol: an over-quota principal's portal runs only if it ends the transaction.
+        prepare_admission_portal(&mut s, "ROLLBACK");
+        let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+        assert!(matches!(&out.upstream[..], [Frontend::Execute { .. }]));
+        let mut s = f.session();
+        f.quota_empty.store(false, Ordering::Relaxed);
+        prepare_admission_portal(&mut s, "SELECT value FROM items");
+        f.quota_empty.store(true, Ordering::Relaxed);
+        let out = s.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+        assert!(out.upstream.is_empty());
+        assert_eq!(code(&out), "NY009");
+        let out = s.frontend(Frontend::Sync);
+        assert!(matches!(&out.upstream[..], [Frontend::Sync]));
+        assert!(s.frontend(Frontend::Terminate).close);
     }
     #[test]
     fn end_audit_failure_with_read_in_flight_is_ny009() {

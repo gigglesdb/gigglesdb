@@ -1945,6 +1945,40 @@ tls = "disable"
     }
 
     #[test]
+    fn service_readlog_flood_limits() {
+        use crate::policy::{ReadLogLimits, ReadLogSink};
+
+        let f = Fixture::new();
+        let file = format!("{EXAMPLE}\n[readlog]\nsink='file'\npath='audit.log'\nmax_bytes=1000\nmax_files=4\n");
+        let c = f.load(&file).unwrap();
+        let sink = c.policy_settings.readlog.unwrap();
+        assert_eq!(sink.limits(), ReadLogLimits::default());
+        assert_eq!(sink.principal_bytes_per_day(), Some(1000));
+        let settings = "refusal_burst_bytes=100\nrefusal_bytes_per_second=7\nrefusal_summary_ms=1000\n\
+            principal_bytes_per_day=5000\nmin_retention_s=0\n";
+        let sink = f.load(&format!("{file}{settings}")).unwrap().policy_settings.readlog.unwrap();
+        let expected = ReadLogLimits {
+            refusal_burst_bytes: 100, refusal_bytes_per_second: 7, refusal_summary_ms: 1000,
+            principal_bytes_per_day: Some(5000), min_retention_s: 0,
+        };
+        assert!(matches!(&sink, ReadLogSink::File { limits, .. } if *limits == expected));
+        assert_eq!(sink.principal_bytes_per_day(), Some(5000));
+        for setting in [
+            "refusal_burst_bytes=0", "refusal_burst_bytes=1073741825", "refusal_burst_bytes=-1",
+            "refusal_bytes_per_second=0", "refusal_bytes_per_second=1.5", "refusal_summary_ms=999",
+            "refusal_summary_ms=86400001", "principal_bytes_per_day=0", "principal_bytes_per_day='1'",
+            "min_retention_s=-1", "min_retention_s=31622401",
+        ] {
+            let errors = f.load(&format!("{file}{setting}")).unwrap_err();
+            let key = setting.split('=').next().unwrap();
+            assert!(errors.iter().any(|error| error.starts_with("readlog: ") && error.contains(key)), "{setting}: {errors:?}");
+        }
+        let errors = f.load(&format!("{EXAMPLE}\n[readlog]\nsink='stdout'\nrefusal_burst_bytes=100")).unwrap_err();
+        assert!(errors.iter().any(|error| error.contains("only configurable with a file sink")));
+        assert_eq!(ReadLogSink::Stdout.principal_bytes_per_day(), None);
+    }
+
+    #[test]
     fn service_policy_settings_parse_and_validate() {
         let f = Fixture::new();
         let c = f.load(EXAMPLE).unwrap();
@@ -1952,7 +1986,7 @@ tls = "disable"
         let text = format!("snapshot_max_age_ms=0\n{EXAMPLE}\n[readlog]\nsink='file'\npath='audit.log'\nmax_bytes=12\n");
         let c = f.load(&text).unwrap();
         assert_eq!(c.policy_settings.snapshot_max_age_ms, Some(0));
-        assert_eq!(c.policy_settings.readlog, Some(crate::policy::ReadLogSink::File { path: f.0.join("audit.log"), max_bytes: 12, max_files: 10 }));
+        assert_eq!(c.policy_settings.readlog, Some(crate::policy::ReadLogSink::File { limits: Default::default(), path: f.0.join("audit.log"), max_bytes: 12, max_files: 10 }));
         for setting in ["snapshot_max_age_ms=-1", "snapshot_max_age_ms=1.5", "snapshot_max_age_ms='1'"] {
             assert!(f.load(&format!("{setting}\n{EXAMPLE}")).is_err());
         }

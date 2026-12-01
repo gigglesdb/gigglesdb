@@ -729,6 +729,18 @@ impl SpannerContext {
 
 impl NunyaSpanner {
     fn authenticate<T>(&self, req: &Request<T>) -> Result<Authenticated, Status> {
+        let who = self.authenticate_unmetered(req)?;
+        self.admit_readlog(&who)?;
+        Ok(who)
+    }
+    /// A principal over its read-log quota, or a full read log, runs no new request;
+    /// the refusal is counted in that principal's next refusal summary.
+    fn admit_readlog(&self, who: &Authenticated) -> Result<(), Status> {
+        self.ctx.readlog.admit(&who.principal, self.ctx.route.as_str()).map_err(status)
+    }
+    /// Authenticate a request that releases no data (Rollback, DeleteSession, a Commit
+    /// without new mutations), which the read-log quota never refuses.
+    fn authenticate_unmetered<T>(&self, req: &Request<T>) -> Result<Authenticated, Status> {
         if self.ctx.serving_gate.as_ref().is_some_and(|g| !g.allow()) || !self.ctx.serving_state().available() {
             return Err(nunya_status(NyCode::ServingUnavailable));
         }
@@ -1780,7 +1792,7 @@ impl SpannerService for NunyaSpanner {
         &self,
         req: Request<DeleteSessionRequest>,
     ) -> Result<Response<()>, Status> {
-        let who = self.authenticate(&req)?;
+        let who = self.authenticate_unmetered(&req)?;
         let req = req.into_inner();
         let audit = RequestAudit::new(self, &who);
         let label = "DeleteSession";
@@ -2100,7 +2112,7 @@ impl SpannerService for NunyaSpanner {
     }
 
     async fn rollback(&self, req: Request<RollbackRequest>) -> Result<Response<()>, Status> {
-        let who = self.authenticate(&req)?;
+        let who = self.authenticate_unmetered(&req)?;
         let req = req.into_inner();
         let audit = RequestAudit::new(self, &who);
         let label = "Rollback";
@@ -2122,7 +2134,11 @@ impl SpannerService for NunyaSpanner {
         &self,
         req: Request<CommitRequest>,
     ) -> Result<Response<CommitResponse>, Status> {
-        let who = self.authenticate(&req)?;
+        let who = self.authenticate_unmetered(&req)?;
+        // Committing an existing transaction releases nothing; new mutations are new writes.
+        if !req.get_ref().mutations.is_empty() {
+            self.admit_readlog(&who)?;
+        }
         let mut req = req.into_inner();
         let label = mutation_statement("Commit", &req.mutations);
         let mut audit = RequestAudit::new(self, &who);
@@ -3519,6 +3535,75 @@ mod tests {
             assert_eq!(record.credential_id, authority.session_secret_credential(row.id, secret.as_bytes()));
             assert_eq!(record.connection, Some(f.svc.watchers.lock().unwrap()[&row.id].connection));
         }
+    }
+    #[tokio::test]
+    async fn read_log_quota_refuses_requests_before_they_run() {
+        struct QuotaLog(Arc<std::sync::atomic::AtomicBool>);
+        impl ReadLog for QuotaLog {
+            fn write_lifecycle(&self, _: &LifecycleRecord) -> Result<(), Refusal> { Ok(()) }
+            fn write(&self, _: &ReadLogRecord) -> Result<(), Refusal> { Ok(()) }
+            fn admit(&self, _: &crate::token::PrincipalId, _: &str) -> Result<(), Refusal> {
+                if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(Refusal::new(NyCode::ReadLogUnavailable, crate::readlog::limit::READLOG_QUOTA));
+                }
+                Ok(())
+            }
+        }
+        let empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = Fixture::with_log(Box::new(QuotaLog(empty.clone()))).await;
+        f.svc.authenticate(&session_request((), f.alice, "password")).unwrap();
+        empty.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = f.svc.authenticate(&session_request((), f.alice, "password")).unwrap_err();
+        assert!(error.message().contains("NY009"), "{}", error.message());
+        assert!(error.message().contains(crate::readlog::limit::READLOG_QUOTA), "{}", error.message());
+    }
+    #[tokio::test]
+    async fn read_log_quota_still_lets_a_principal_end_transactions_and_sessions() {
+        struct QuotaLog(Arc<std::sync::atomic::AtomicBool>);
+        impl ReadLog for QuotaLog {
+            fn write_lifecycle(&self, _: &LifecycleRecord) -> Result<(), Refusal> { Ok(()) }
+            fn write(&self, _: &ReadLogRecord) -> Result<(), Refusal> { Ok(()) }
+            fn admit(&self, _: &crate::token::PrincipalId, _: &str) -> Result<(), Refusal> {
+                if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(Refusal::new(NyCode::ReadLogUnavailable, crate::readlog::limit::READLOG_QUOTA));
+                }
+                Ok(())
+            }
+        }
+        let empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = Fixture::with_log(Box::new(QuotaLog(empty.clone()))).await;
+        let session = f.session().await;
+        let a = begin_rw(&f, &session).await;
+        let b = begin_rw(&f, &session).await;
+        let mutation = Mutation {
+            operation: Some(mutation::Operation::Insert(mutation::Write {
+                table: "customers".into(),
+                columns: vec!["email".into()],
+                values: vec![ListValue { values: vec![f.token()] }],
+            })),
+        };
+        let select = ExecuteSqlRequest {
+            session: session.clone(),
+            sql: "SELECT email FROM customers".into(),
+            ..Default::default()
+        };
+        empty.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ny009 = |error: Status| assert!(error.message().contains("NY009"), "{}", error.message());
+        ny009(f.svc.execute_sql(f.request(select, "alice")).await.unwrap_err());
+        let mut with_mutations = txn_commit(&session, &a);
+        with_mutations.mutations = vec![mutation];
+        ny009(f.svc.commit(f.request(with_mutations, "alice")).await.unwrap_err());
+        let commits = f.fake.commits.lock().unwrap().len();
+        f.svc.commit(f.request(txn_commit(&session, &a), "alice")).await.unwrap();
+        assert_eq!(f.fake.commits.lock().unwrap().len(), commits + 1);
+        f.svc
+            .rollback(f.request(RollbackRequest { session: session.clone(), transaction_id: b }, "alice"))
+            .await
+            .unwrap();
+        f.svc
+            .delete_session(f.request(DeleteSessionRequest { name: session }, "alice"))
+            .await
+            .unwrap();
     }
     #[tokio::test]
     async fn retired_token_parameter_in_show_column_is_refused() {

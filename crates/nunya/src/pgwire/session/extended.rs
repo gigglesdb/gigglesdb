@@ -463,11 +463,12 @@ impl Session {
                 Frontend::Execute { portal, max_rows } => {
                     // Admit at processing time so deferred executes use current authority.
                     let mode = self.admit()?;
-                    let portal_state = self
-                        .portals
-                        .get(&portal)
-                        .cloned()
-                        .ok_or_else(|| failure(NyCode::NotAnalysable))?;
+                    let portal_state = self.portals.get(&portal).cloned();
+                    // Transaction end releases no data, so the read-log quota never refuses it.
+                    if !portal_state.as_ref().is_some_and(|p| super::ends_transaction(&p.prepared.kind)) {
+                        self.admit_readlog()?;
+                    }
+                    let portal_state = portal_state.ok_or_else(|| failure(NyCode::NotAnalysable))?;
                     let p = portal_state.prepared;
                     if !mode.permits_write() && writes(&p.kind) {
                         return Err(failure(NyCode::StatementNotAllowed));

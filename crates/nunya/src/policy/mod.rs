@@ -89,7 +89,63 @@ pub enum ReadLogSink {
         /// Number of rotated predecessors to retain.
         #[serde(default = "default_readlog_max_files")]
         max_files: usize,
+        /// Per-principal flood limits and the retention floor.
+        #[serde(default)]
+        limits: ReadLogLimits,
     },
+}
+impl ReadLogSink {
+    /// Flood limits in force for this sink; stdout uses the defaults without a quota.
+    pub fn limits(&self) -> ReadLogLimits {
+        match self {
+            Self::Stdout => ReadLogLimits::default(),
+            Self::File { limits, .. } => *limits,
+        }
+    }
+    /// Per-principal daily byte quota: explicit, or a quarter of the retained file budget.
+    pub fn principal_bytes_per_day(&self) -> Option<u64> {
+        match self {
+            Self::Stdout => None,
+            Self::File { max_bytes, max_files, limits, .. } => Some(limits.principal_bytes_per_day.unwrap_or_else(|| {
+                let files = u64::try_from(*max_files).unwrap_or(u64::MAX);
+                (max_bytes.saturating_mul(files) / 4).max(1)
+            })),
+        }
+    }
+}
+/// Default refusal burst, in bytes of refused-statement records per principal.
+pub(crate) const DEFAULT_REFUSAL_BURST_BYTES: u64 = 65_536;
+/// Default refusal refill rate, in bytes per second per principal.
+pub(crate) const DEFAULT_REFUSAL_BYTES_PER_SECOND: u64 = 512;
+/// Default period of suppressed-refusal summaries.
+pub(crate) const DEFAULT_REFUSAL_SUMMARY_MS: u64 = 60_000;
+/// Default minimum age of the newest record in a rotated file before it may be deleted.
+pub(crate) const DEFAULT_MIN_RETENTION_S: u64 = 86_400;
+/// Read-log flood limits; buckets live with the reloadable read-log wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ReadLogLimits {
+    /// Refused-statement record bytes a principal may write in a burst.
+    pub refusal_burst_bytes: u64,
+    /// Refused-statement record bytes per second a principal regains.
+    pub refusal_bytes_per_second: u64,
+    /// Period of suppressed-refusal summaries in milliseconds.
+    pub refusal_summary_ms: u64,
+    /// Explicit per-principal daily quota over all records; `None` derives it from file size.
+    pub principal_bytes_per_day: Option<u64>,
+    /// Minimum age in seconds of a rotated file's newest record before deletion; 0 disables.
+    pub min_retention_s: u64,
+}
+impl Default for ReadLogLimits {
+    fn default() -> Self {
+        Self {
+            refusal_burst_bytes: DEFAULT_REFUSAL_BURST_BYTES,
+            refusal_bytes_per_second: DEFAULT_REFUSAL_BYTES_PER_SECOND,
+            refusal_summary_ms: DEFAULT_REFUSAL_SUMMARY_MS,
+            principal_bytes_per_day: None,
+            min_retention_s: DEFAULT_MIN_RETENTION_S,
+        }
+    }
 }
 /// Service-level defaults resolved with policy file settings.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -1,16 +1,18 @@
 //! JSON-line read logging with bounded file rotation.
+pub mod limit;
 use crate::{
     error::{NyCode, Refusal},
     policy::{MAX_READLOG_FILES, ReadLogSink},
     token::{PrincipalId, SessionId, ScopeId},
     state::model::CredentialId,
 };
+pub use limit::{Clock, Limiter, SystemClock};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
 };
 /// Result of the logged statement.
 #[derive(Clone)]
@@ -123,7 +125,7 @@ pub struct LifecycleRecord {
     /// Fixed, data-free reason code.
     pub reason: &'static str,
 }
-fn lifecycle_line(rec: &LifecycleRecord) -> Result<Vec<u8>, Refusal> {
+pub(crate) fn lifecycle_line(rec: &LifecycleRecord) -> Result<Vec<u8>, Refusal> {
     let event = match &rec.kind {
         LifecycleKind::MembershipReset { .. } => serde_json::json!("membership_reset"),
         kind => serde_json::to_value(kind).map_err(|_| failure())?,
@@ -148,8 +150,26 @@ fn failure() -> Refusal {
     Refusal::new(NyCode::ReadLogUnavailable, "read log unavailable")
 }
 const TOKENS_PER_RECORD: usize = 10_000;
+/// Most statement-text bytes stored in one record.
+pub(crate) const MAX_STATEMENT_BYTES: usize = 4096;
 
-fn line(rec: &ReadLogRecord) -> Result<Vec<u8>, Refusal> {
+/// Longest prefix of `text` that fits in `max` bytes and ends on a UTF-8 boundary.
+pub(crate) fn truncate_utf8(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+/// Hex of the first 16 bytes of the SHA-256 of `text`.
+fn short_sha256(text: &str) -> String {
+    Sha256::digest(text.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn line(rec: &ReadLogRecord) -> Result<Vec<u8>, Refusal> {
     let outcome = match rec.outcome {
         Outcome::Allowed => "allowed",
         Outcome::Refused(c) => c.sqlstate(),
@@ -163,9 +183,14 @@ fn line(rec: &ReadLogRecord) -> Result<Vec<u8>, Refusal> {
         "session": session, "scope": rec.scope.to_hex(), "connection": rec.connection,
         "credential_id": rec.credential_id.map(|id| id.to_hex()), "route": rec.route,
         "policy_revision": rec.policy_revision, "config_revision": rec.config_revision,
-        "fingerprint": rec.statement_fingerprint, "statement": rec.statement,
+        "fingerprint": rec.statement_fingerprint,
+        "statement": truncate_utf8(&rec.statement, MAX_STATEMENT_BYTES),
         "outcome": outcome, "rows": rec.rows, "tokens": first,
     });
+    if rec.statement.len() > MAX_STATEMENT_BYTES {
+        record["statement_len"] = serde_json::json!(rec.statement.len());
+        record["statement_sha256"] = serde_json::json!(short_sha256(&rec.statement));
+    }
     if parts > 1 {
         record["tokens_total"] = serde_json::json!(total);
         record["token_parts"] = serde_json::json!(parts);
@@ -183,12 +208,44 @@ fn line(rec: &ReadLogRecord) -> Result<Vec<u8>, Refusal> {
     }
     Ok(bytes)
 }
+/// A record already encoded by the flood limiter, with its source when there is one.
+pub enum Prepared<'a> {
+    /// A statement record and its encoded lines.
+    Statement(&'a ReadLogRecord, &'a [u8]),
+    /// A lifecycle record and its encoded line.
+    Lifecycle(&'a LifecycleRecord, &'a [u8]),
+    /// An encoded `refusals_suppressed` summary and its timestamp.
+    Summary(u64, &'a [u8]),
+}
 /// Durable-enough per-record logging contract; failures always use NY009.
 pub trait ReadLog: Send + Sync {
     /// Write and flush a statement and any token continuation records together.
     fn write(&self, rec: &ReadLogRecord) -> Result<(), Refusal>;
     /// Write and flush one lifecycle record.
     fn write_lifecycle(&self, rec: &LifecycleRecord) -> Result<(), Refusal>;
+    /// Write a record the limiter already encoded; capture sinks keep the structured record.
+    fn write_prepared(&self, prepared: Prepared<'_>) -> Result<(), Refusal> {
+        match prepared {
+            Prepared::Statement(rec, _) => self.write(rec),
+            Prepared::Lifecycle(rec, _) => self.write_lifecycle(rec),
+            Prepared::Summary(..) => Ok(()),
+        }
+    }
+    /// Refuse a new statement from `principal` before it runs (quota exhausted or log full).
+    fn admit(&self, _principal: &PrincipalId, _route: &str) -> Result<(), Refusal> {
+        Ok(())
+    }
+    /// Whether the sink has reached its retention hard stop.
+    fn full(&self) -> bool {
+        false
+    }
+}
+fn prepared_parts<'a>(prepared: &Prepared<'a>) -> (u64, &'a [u8]) {
+    match prepared {
+        Prepared::Statement(rec, bytes) => (rec.ts_unix_ms, bytes),
+        Prepared::Lifecycle(rec, bytes) => (rec.at_ms, bytes),
+        Prepared::Summary(ts, bytes) => (*ts, bytes),
+    }
 }
 /// Standard-output JSON log.
 pub struct StdoutLog;
@@ -199,6 +256,9 @@ impl ReadLog for StdoutLog {
     fn write_lifecycle(&self, rec: &LifecycleRecord) -> Result<(), Refusal> {
         self.write_bytes(&lifecycle_line(rec)?)
     }
+    fn write_prepared(&self, prepared: Prepared<'_>) -> Result<(), Refusal> {
+        self.write_bytes(prepared_parts(&prepared).1)
+    }
 }
 impl StdoutLog {
     fn write_bytes(&self, bytes: &[u8]) -> Result<(), Refusal> {
@@ -208,20 +268,56 @@ impl StdoutLog {
             .map_err(|_| failure())
     }
 }
+/// Read-log counters that survive sink replacement.
+#[derive(Default)]
+pub struct SinkMetrics {
+    /// Rotations that kept more than `max_files` predecessors because of the retention floor.
+    pub retention_overflow_total: AtomicU64,
+}
+#[derive(Clone, Copy)]
+enum Backup {
+    Missing,
+    /// Present, with the timestamp of its last record when readable.
+    Present(Option<u64>),
+}
 struct FileState {
     file: Option<File>,
     size: u64,
+    /// Newest record timestamp in the current file.
+    newest: Option<u64>,
+    /// Rotated predecessors; index 0 is `.1`. The last entry is always present.
+    backups: Vec<Backup>,
+    /// Monotonic time of the last predecessor scan made while at the hard stop.
+    scanned_ms: u64,
 }
-/// Append-only JSON log with a bounded number of rotated predecessors.
+/// Append-only JSON log with a bounded number of rotated predecessors and a retention floor.
 pub struct FileLog {
     path: PathBuf,
     max_bytes: u64,
     max_files: usize,
+    min_retention_ms: u64,
+    clock: Arc<dyn Clock>,
+    metrics: Arc<SinkMetrics>,
     state: Mutex<FileState>,
 }
 impl FileLog {
     /// Open an existing log for append, or create it without creating parents.
     pub fn open(path: &Path, max_bytes: u64, max_files: usize) -> Result<Self, Refusal> {
+        Self::open_with(
+            path, max_bytes, max_files, crate::policy::DEFAULT_MIN_RETENTION_S,
+            Arc::new(SystemClock::new()), Arc::default(),
+        )
+    }
+    /// Open with a retention floor, clock and shared counters. Floor timestamps are
+    /// recovered from the last record of each rotated file, never from mtime.
+    pub fn open_with(
+        path: &Path,
+        max_bytes: u64,
+        max_files: usize,
+        min_retention_s: u64,
+        clock: Arc<dyn Clock>,
+        metrics: Arc<SinkMetrics>,
+    ) -> Result<Self, Refusal> {
         if !(1..=MAX_READLOG_FILES).contains(&max_files) {
             return Err(failure());
         }
@@ -231,23 +327,67 @@ impl FileLog {
             .open(path)
             .map_err(|_| failure())?;
         let size = file.metadata().map_err(|_| failure())?.len();
-        Ok(Self {
+        let log = Self {
             path: path.into(),
             max_bytes,
             max_files,
-            state: Mutex::new(FileState {
-                file: Some(file),
-                size,
-            }),
-        })
+            min_retention_ms: min_retention_s.saturating_mul(1000),
+            clock,
+            metrics,
+            state: Mutex::new(FileState { file: Some(file), size, newest: None, backups: vec![], scanned_ms: 0 }),
+        };
+        {
+            let mut state = log.state.lock().map_err(|_| failure())?;
+            state.newest = last_record_ts(path);
+            log.scan(&mut state);
+        }
+        Ok(log)
+    }
+    /// Re-read which predecessors exist; files added or archived by an operator count.
+    /// Known files keep their cached timestamp; others are read from their last record.
+    fn scan(&self, state: &mut FileState) {
+        let mut backups: Vec<Backup> = (1..=self.max_files * 2)
+            .map(|number| {
+                let backup = self.backup_path(number);
+                if !backup.is_file() {
+                    return Backup::Missing;
+                }
+                match state.backups.get(number - 1) {
+                    Some(Backup::Present(ts)) => Backup::Present(*ts),
+                    _ => Backup::Present(last_record_ts(&backup)),
+                }
+            })
+            .collect();
+        while matches!(backups.last(), Some(Backup::Missing)) {
+            backups.pop();
+        }
+        state.backups = backups;
     }
 }
 impl ReadLog for FileLog {
     fn write(&self, rec: &ReadLogRecord) -> Result<(), Refusal> {
-        self.write_bytes(&line(rec)?)
+        self.write_bytes(rec.ts_unix_ms, &line(rec)?)
     }
     fn write_lifecycle(&self, rec: &LifecycleRecord) -> Result<(), Refusal> {
-        self.write_bytes(&lifecycle_line(rec)?)
+        self.write_bytes(rec.at_ms, &lifecycle_line(rec)?)
+    }
+    fn write_prepared(&self, prepared: Prepared<'_>) -> Result<(), Refusal> {
+        let (ts, bytes) = prepared_parts(&prepared);
+        self.write_bytes(ts, bytes)
+    }
+    fn full(&self) -> bool {
+        let Ok(mut state) = self.state.lock() else { return true };
+        let now = self.clock.unix_ms();
+        if !self.at_hard_stop(&state, now) {
+            return false;
+        }
+        // While full, notice an operator archiving old files, at most once a second.
+        let monotonic = self.clock.monotonic_ms();
+        if monotonic.saturating_sub(state.scanned_ms) >= 1000 {
+            state.scanned_ms = monotonic;
+            self.scan(&mut state);
+        }
+        self.at_hard_stop(&state, now)
     }
 }
 impl FileLog {
@@ -256,31 +396,81 @@ impl FileLog {
         name.push(format!(".{number}"));
         PathBuf::from(name)
     }
+    /// A rotated file may be deleted once its newest record is older than the floor.
+    fn expired(&self, backup: Backup, now: u64) -> bool {
+        match backup {
+            // An absent file or an unreadable last record gives no evidence of recent reads.
+            Backup::Missing | Backup::Present(None) => true,
+            Backup::Present(Some(ts)) => {
+                self.min_retention_ms == 0 || now.saturating_sub(ts) >= self.min_retention_ms
+            }
+        }
+    }
+    fn at_hard_stop(&self, state: &FileState, now: u64) -> bool {
+        state.backups.len() >= self.max_files * 2
+            && !state.backups.last().is_some_and(|oldest| self.expired(*oldest, now))
+    }
+    /// Rotate the current file, honouring the retention floor; false at the hard stop.
+    fn rotate(&self, state: &mut FileState) -> Result<bool, Refusal> {
+        let now = self.clock.unix_ms();
+        self.scan(state);
+        // Delete the oldest predecessors only while they are past the retention floor.
+        while state.backups.len() >= self.max_files {
+            let oldest = *state.backups.last().ok_or_else(failure)?;
+            if !self.expired(oldest, now) {
+                break;
+            }
+            ignore_missing(std::fs::remove_file(self.backup_path(state.backups.len())))?;
+            state.backups.pop();
+            while matches!(state.backups.last(), Some(Backup::Missing)) {
+                state.backups.pop();
+            }
+        }
+        if state.backups.len() >= self.max_files * 2 {
+            return Ok(false);
+        }
+        let overflow = state.backups.len() >= self.max_files;
+        // Close before renaming on Windows. Any failure leaves the sink closed.
+        let mut file = state.file.take().ok_or_else(failure)?;
+        file.flush().and_then(|_| file.sync_data()).map_err(|_| failure())?;
+        drop(file);
+        for number in (1..=state.backups.len()).rev() {
+            ignore_missing(std::fs::rename(
+                self.backup_path(number),
+                self.backup_path(number + 1),
+            ))?;
+        }
+        std::fs::rename(&self.path, self.backup_path(1)).map_err(|_| failure())?;
+        state.backups.insert(0, Backup::Present(state.newest));
+        state.file = Some(
+            OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .open(&self.path)
+                .map_err(|_| failure())?,
+        );
+        state.size = 0;
+        state.newest = None;
+        if overflow {
+            self.metrics.retention_overflow_total.fetch_add(1, Ordering::Relaxed);
+            eprintln!("readlog: retention floor kept a rotated file beyond max_files (min_retention_s)");
+        }
+        if self.at_hard_stop(state, now) {
+            eprintln!(
+                "readlog: FULL: rotated files reached twice max_files within min_retention_s; \
+                 new statements are refused with NY009 until the oldest file ages out or is archived"
+            );
+        }
+        Ok(true)
+    }
 
-    fn write_bytes(&self, bytes: &[u8]) -> Result<(), Refusal> {
+    fn write_bytes(&self, ts: u64, bytes: &[u8]) -> Result<(), Refusal> {
         let len = u64::try_from(bytes.len()).map_err(|_| failure())?;
         let mut state = self.state.lock().map_err(|_| failure())?;
         if state.size != 0 && state.size.checked_add(len).ok_or_else(failure)? > self.max_bytes {
-            // Close before renaming on Windows. Any failure leaves the sink closed.
-            let mut file = state.file.take().ok_or_else(failure)?;
-            file.flush().and_then(|_| file.sync_data()).map_err(|_| failure())?;
-            drop(file);
-            ignore_missing(std::fs::remove_file(self.backup_path(self.max_files)))?;
-            for number in (1..self.max_files).rev() {
-                ignore_missing(std::fs::rename(
-                    self.backup_path(number),
-                    self.backup_path(number + 1),
-                ))?;
-            }
-            std::fs::rename(&self.path, self.backup_path(1)).map_err(|_| failure())?;
-            state.file = Some(
-                OpenOptions::new()
-                    .create_new(true)
-                    .append(true)
-                    .open(&self.path)
-                    .map_err(|_| failure())?,
-            );
-            state.size = 0;
+            // At the hard stop the current file grows past max_bytes instead of deleting
+            // records younger than the floor; the limiter lets only must-write records through.
+            self.rotate(&mut state)?;
         }
         let file = state.file.as_mut().ok_or_else(failure)?;
         if file.write_all(bytes).and_then(|_| file.flush()).is_err() {
@@ -288,7 +478,43 @@ impl FileLog {
             return Err(failure());
         }
         state.size = state.size.checked_add(len).ok_or_else(failure)?;
+        state.newest = Some(state.newest.map_or(ts, |newest| newest.max(ts)));
         Ok(())
+    }
+}
+/// Timestamp of the last parseable record in a log file, read backwards from its tail.
+fn last_record_ts(path: &Path) -> Option<u64> {
+    const CHUNK: u64 = 64 * 1024;
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut start = len;
+    let mut tail: Vec<u8> = Vec::new();
+    loop {
+        let from = start.saturating_sub(CHUNK);
+        let mut chunk = vec![0; usize::try_from(start - from).ok()?];
+        file.seek(SeekFrom::Start(from)).ok()?;
+        file.read_exact(&mut chunk).ok()?;
+        chunk.extend_from_slice(&tail);
+        tail = chunk;
+        start = from;
+        // Lines are complete after the first newline, or everywhere once the start is read.
+        let complete = if start == 0 {
+            &tail[..]
+        } else {
+            tail.iter().position(|b| *b == b'\n').map_or(&[][..], |p| &tail[p + 1..])
+        };
+        for line in complete.split(|b| *b == b'\n').rev() {
+            let ts = serde_json::from_slice::<serde_json::Value>(line)
+                .ok()
+                .and_then(|value| value.get("ts")?.as_u64());
+            if ts.is_some() {
+                return ts;
+            }
+        }
+        if start == 0 || len - start >= LIMIT {
+            return None;
+        }
     }
 }
 fn ignore_missing(result: std::io::Result<()>) -> Result<(), Refusal> {
@@ -299,13 +525,13 @@ fn ignore_missing(result: std::io::Result<()>) -> Result<(), Refusal> {
     }
 }
 
-/// Open the configured read-log destination.
-pub fn open_sink(sink: &ReadLogSink) -> Result<Box<dyn ReadLog>, Refusal> {
+/// Open the configured read-log destination with the limiter's clock and counters.
+pub fn open_sink(sink: &ReadLogSink, limiter: &Limiter) -> Result<Box<dyn ReadLog>, Refusal> {
     match sink {
         ReadLogSink::Stdout => Ok(Box::new(StdoutLog)),
-        ReadLogSink::File { path, max_bytes, max_files } => {
-            Ok(Box::new(FileLog::open(path, *max_bytes, *max_files)?))
-        }
+        ReadLogSink::File { path, max_bytes, max_files, limits } => Ok(Box::new(FileLog::open_with(
+            path, *max_bytes, *max_files, limits.min_retention_s, limiter.clock(), limiter.sink_metrics(),
+        )?)),
     }
 }
 /// Fingerprint preserving case and collapsing whitespace everywhere, including quotes.
@@ -791,6 +1017,112 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), second_bytes);
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    fn at(ts: u64) -> ReadLogRecord {
+        let mut rec = record();
+        rec.ts_unix_ms = ts;
+        rec
+    }
+    fn timestamps(path: &Path) -> Vec<u64> {
+        std::fs::read(path)
+            .unwrap()
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice::<serde_json::Value>(l).unwrap()["ts"].as_u64().unwrap())
+            .collect()
+    }
+    #[test]
+    fn retention_floor_keeps_young_files_and_hard_stops() {
+        use super::limit::tests::FakeClock;
+        const START: u64 = 1_800_000_000_000;
+        let dir = temp();
+        let path = dir.join("audit");
+        let clock = FakeClock::new(START);
+        let metrics = Arc::new(SinkMetrics::default());
+        let open = || FileLog::open_with(&path, 1, 1, 100, clock.clone(), metrics.clone()).unwrap();
+        let log = open();
+        log.write(&at(START)).unwrap();
+        clock.advance(60_000);
+        log.write(&at(START + 60_000)).unwrap();
+        assert_eq!(timestamps(&log.backup_path(1)), [START]);
+        assert!(!log.full());
+        // .1 is younger than the floor: kept, rotated past max_files.
+        log.write(&at(START + 60_000)).unwrap();
+        assert_eq!(timestamps(&log.backup_path(2)), [START]);
+        assert_eq!(timestamps(&log.backup_path(1)), [START + 60_000]);
+        assert_eq!(metrics.retention_overflow_total.load(Ordering::Relaxed), 1);
+        // Two predecessors is the hard stop for max_files = 1: no third, the file grows.
+        assert!(log.full());
+        log.write(&at(START + 60_000)).unwrap();
+        assert!(!log.backup_path(3).exists());
+        assert_eq!(timestamps(&path), [START + 60_000, START + 60_000]);
+        drop(log);
+
+        // Restart: floor timestamps come from each file's last record, not its mtime.
+        let log = open();
+        assert!(log.full());
+        clock.advance(40_000);
+        // The oldest file (newest record at START) is now past the floor; the other is not.
+        assert!(!log.full());
+        log.write(&at(START + 100_000)).unwrap();
+        assert_eq!(timestamps(&log.backup_path(2)), [START + 60_000]);
+        assert_eq!(timestamps(&log.backup_path(1)), [START + 60_000, START + 60_000]);
+        assert_eq!(timestamps(&path), [START + 100_000]);
+        assert!(!log.backup_path(3).exists());
+        assert_eq!(metrics.retention_overflow_total.load(Ordering::Relaxed), 2);
+        assert!(log.full());
+        // An operator archiving the oldest file clears the hard stop.
+        std::fs::remove_file(log.backup_path(2)).unwrap();
+        clock.advance(1_000);
+        assert!(!log.full());
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn floor_zero_keeps_plain_rotation() {
+        use super::limit::tests::FakeClock;
+        let dir = temp();
+        let path = dir.join("audit");
+        let clock = FakeClock::new(1_800_000_000_000);
+        let log = FileLog::open_with(&path, 1, 2, 0, clock.clone(), Arc::default()).unwrap();
+        for _ in 0..6 {
+            log.write(&at(clock.unix_ms())).unwrap();
+        }
+        assert!(log.backup_path(2).exists());
+        assert!(!log.backup_path(3).exists());
+        assert!(!log.full());
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn last_record_timestamp_skips_a_torn_tail() {
+        let dir = temp();
+        let path = dir.join("audit");
+        let mut bytes = line(&at(7)).unwrap();
+        let mut big = at(9);
+        big.tokens_released = (0..30_000).map(|i| format!("token_{i}")).collect();
+        bytes.extend(line(&big).unwrap());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(last_record_ts(&path), Some(9));
+        bytes.extend_from_slice(b"{\"ts\":11,\"kind\":\"stat");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(last_record_ts(&path), Some(9));
+        std::fs::write(&path, b"not json\n").unwrap();
+        assert_eq!(last_record_ts(&path), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn long_statements_are_capped_on_a_character_boundary() {
+        let mut rec = record();
+        rec.statement = format!("SELECT '{}'", "é".repeat(5000));
+        let value: serde_json::Value = serde_json::from_slice(&line(&rec).unwrap()).unwrap();
+        let stored = value["statement"].as_str().unwrap();
+        assert!(stored.len() <= MAX_STATEMENT_BYTES && stored.len() > MAX_STATEMENT_BYTES - 4);
+        assert!(rec.statement.starts_with(stored));
+        assert_eq!(value["statement_len"], rec.statement.len());
+        assert_eq!(value["statement_sha256"], short_sha256(&rec.statement));
+        let short: serde_json::Value = serde_json::from_slice(&line(&record()).unwrap()).unwrap();
+        assert!(short.get("statement_len").is_none() && short.get("statement_sha256").is_none());
     }
     #[test]
     fn fingerprints_use_redacted_plaintext() {

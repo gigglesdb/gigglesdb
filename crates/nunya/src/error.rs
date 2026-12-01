@@ -133,6 +133,10 @@ impl Refusal {
                 NyCode::MaskedExpression,
                 JSON_GROUP_BLIND | JSON_GROUP_MASKED | JSON_GROUP_UNLISTED | JSON_GROUP_NOT_LEAF,
             ) => self.reason,
+            (
+                NyCode::ReadLogUnavailable,
+                crate::readlog::limit::READLOG_QUOTA | crate::readlog::limit::READLOG_FULL,
+            ) => self.reason,
             _ => self.code.message(),
         }
     }

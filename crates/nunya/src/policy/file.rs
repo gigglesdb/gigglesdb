@@ -51,6 +51,54 @@ struct RawLog {
     path: Option<Value>,
     max_bytes: Option<Value>,
     max_files: Option<Value>,
+    refusal_burst_bytes: Option<Value>,
+    refusal_bytes_per_second: Option<Value>,
+    refusal_summary_ms: Option<Value>,
+    principal_bytes_per_day: Option<Value>,
+    min_retention_s: Option<Value>,
+}
+/// Largest accepted refusal burst and refill rate (1 GiB).
+const MAX_REFUSAL_BYTES: u64 = 1 << 30;
+/// Accepted refusal summary periods: one second to one day.
+const REFUSAL_SUMMARY_MS: std::ops::RangeInclusive<u64> = 1_000..=86_400_000;
+/// Largest accepted retention floor: 366 days.
+const MAX_MIN_RETENTION_S: u64 = 366 * 86_400;
+/// Largest accepted per-principal daily quota (1 PiB).
+const MAX_PRINCIPAL_BYTES_PER_DAY: u64 = 1 << 50;
+fn parse_limits(raw: &mut RawLog, errors: &mut Vec<PolicyError>) -> (crate::policy::ReadLogLimits, bool) {
+    let mut limits = crate::policy::ReadLogLimits::default();
+    let mut any = false;
+    let mut bounded = |value: Option<Value>, range: std::ops::RangeInclusive<u64>, problem: &str, errors: &mut Vec<PolicyError>| {
+        any |= value.is_some();
+        let parsed: Option<u64> = field(value, "readlog", problem, errors);
+        match parsed {
+            Some(value) if range.contains(&value) => Some(value),
+            Some(_) => {
+                error(errors, "readlog", problem);
+                None
+            }
+            None => None,
+        }
+    };
+    if let Some(value) = bounded(raw.refusal_burst_bytes.take(), 1..=MAX_REFUSAL_BYTES,
+        "refusal_burst_bytes must be an integer from 1 to 1073741824", errors) {
+        limits.refusal_burst_bytes = value;
+    }
+    if let Some(value) = bounded(raw.refusal_bytes_per_second.take(), 1..=MAX_REFUSAL_BYTES,
+        "refusal_bytes_per_second must be an integer from 1 to 1073741824", errors) {
+        limits.refusal_bytes_per_second = value;
+    }
+    if let Some(value) = bounded(raw.refusal_summary_ms.take(), REFUSAL_SUMMARY_MS,
+        "refusal_summary_ms must be an integer from 1000 to 86400000", errors) {
+        limits.refusal_summary_ms = value;
+    }
+    limits.principal_bytes_per_day = bounded(raw.principal_bytes_per_day.take(), 1..=MAX_PRINCIPAL_BYTES_PER_DAY,
+        "principal_bytes_per_day must be an integer from 1 to 1125899906842624", errors);
+    if let Some(value) = bounded(raw.min_retention_s.take(), 0..=MAX_MIN_RETENTION_S,
+        "min_retention_s must be an integer from 0 to 31622400", errors) {
+        limits.min_retention_s = value;
+    }
+    (limits, any)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,11 +186,18 @@ fn domain_name_valid(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 pub(crate) fn parse_log(value: Value, errors: &mut Vec<PolicyError>) -> ReadLogSink {
-    let Some(raw): Option<RawLog> = table(
-        value, &["sink", "path", "max_bytes", "max_files"], "readlog", errors,
+    let Some(mut raw): Option<RawLog> = table(
+        value,
+        &[
+            "sink", "path", "max_bytes", "max_files", "refusal_burst_bytes", "refusal_bytes_per_second",
+            "refusal_summary_ms", "principal_bytes_per_day", "min_retention_s",
+        ],
+        "readlog",
+        errors,
     ) else {
         return ReadLogSink::Stdout;
     };
+    let (limits, has_limits) = parse_limits(&mut raw, errors);
     let sink = required_string(raw.sink, "readlog", "sink must be stdout or file", errors);
     let path: Option<String> = field(raw.path, "readlog", "path must be a string", errors);
     let max_bytes: Option<u64> = field(
@@ -170,6 +225,9 @@ pub(crate) fn parse_log(value: Value, errors: &mut Vec<PolicyError>) -> ReadLogS
             if has_max_files {
                 error(errors, "readlog", "max_files is only valid with a file sink");
             }
+            if has_limits {
+                error(errors, "readlog", "flood limits are only configurable with a file sink");
+            }
             ReadLogSink::Stdout
         }
         Some("file") => match path {
@@ -177,6 +235,7 @@ pub(crate) fn parse_log(value: Value, errors: &mut Vec<PolicyError>) -> ReadLogS
                 path: PathBuf::from(path),
                 max_bytes,
                 max_files,
+                limits,
             },
             _ => {
                 error(errors, "readlog", "file sink requires path");
@@ -871,7 +930,7 @@ pub(crate) fn readlog_key(sink: &crate::policy::ReadLogSink) -> crate::policy::R
     use crate::policy::ReadLogSink;
     match sink {
         ReadLogSink::Stdout => ReadLogSink::Stdout,
-        ReadLogSink::File { path, max_bytes, max_files } => {
+        ReadLogSink::File { path, max_bytes, max_files, limits } => {
             let canonical = std::fs::canonicalize(path)
                 .or_else(|error| {
                     let parent = path
@@ -888,6 +947,7 @@ pub(crate) fn readlog_key(sink: &crate::policy::ReadLogSink) -> crate::policy::R
                 path: canonical,
                 max_bytes: *max_bytes,
                 max_files: *max_files,
+                limits: *limits,
             }
         }
     }
@@ -1122,7 +1182,7 @@ placeholder = "**"
         assert_eq!(policy.snapshot_max_age_ms, 60000);
         assert_eq!(
             policy.readlog,
-            ReadLogSink::File {
+            ReadLogSink::File { limits: Default::default(),
                 path: "/var/log/nunya/read.log".into(),
                 max_bytes: 104857600,
                 max_files: 10
@@ -1465,7 +1525,7 @@ placeholder = "**"
     fn resolution_checks_both_sources() {
         let doc = || parse_policy_document("").unwrap();
         let stdout = ReadLogSink::Stdout;
-        let file = ReadLogSink::File { path: PathBuf::from("other.log"), max_bytes: 1, max_files: 10 };
+        let file = ReadLogSink::File { limits: Default::default(), path: PathBuf::from("other.log"), max_bytes: 1, max_files: 10 };
         for (declared, service, expected) in [
             (Some(stdout.clone()), None, stdout.clone()),
             (None, Some(stdout.clone()), stdout.clone()),
@@ -1485,8 +1545,8 @@ placeholder = "**"
         assert_eq!(resolve(d, &ServicePolicySettings { snapshot_max_age_ms: Some(43), ..Default::default() }).unwrap_err()[0].message, "snapshot_max_age_ms: policy file and service config disagree");
         let base = std::env::temp_dir();
         let mut d = doc();
-        d.file_readlog = Some(ReadLogSink::File { path: base.join(".").join("resolution.log"), max_bytes: 12, max_files: 10 });
-        let service = ServicePolicySettings { readlog: Some(ReadLogSink::File { path: std::fs::canonicalize(base).unwrap().join("resolution.log"), max_bytes: 12, max_files: 10 }), ..Default::default() };
+        d.file_readlog = Some(ReadLogSink::File { limits: Default::default(), path: base.join(".").join("resolution.log"), max_bytes: 12, max_files: 10 });
+        let service = ServicePolicySettings { readlog: Some(ReadLogSink::File { limits: Default::default(), path: std::fs::canonicalize(base).unwrap().join("resolution.log"), max_bytes: 12, max_files: 10 }), ..Default::default() };
         assert!(resolve(d.clone(), &service).is_ok());
         let mut service = service;
         if let Some(ReadLogSink::File { max_files, .. }) = &mut service.readlog {

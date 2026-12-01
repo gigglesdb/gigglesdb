@@ -275,7 +275,7 @@ mod tests {
             crate::serve::parse_policy_bytes(&path, &std::fs::read(&path).unwrap(), &crate::policy::ServicePolicySettings::default()).unwrap();
         assert_eq!(checked, served);
         let checked = checked.policy;
-        let absolute = crate::policy::ReadLogSink::File {
+        let absolute = crate::policy::ReadLogSink::File { limits: Default::default(),
             path: dir.as_path().join("read.log"),
             max_bytes: 104857600,
             max_files: 10,

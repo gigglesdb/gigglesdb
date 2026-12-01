@@ -113,38 +113,76 @@ pub(crate) struct Revisions {
     pub(crate) policy: String,
     pub(crate) config: String,
 }
+/// The shared read-log sink behind every route, with its flood limiter.
+///
+/// The limiter is shared by every clone and survives sink replacement, so a read-log
+/// reload keeps every principal's buckets and pending refusal counts.
 #[derive(Clone)]
 pub(crate) struct ReloadableLog(
     pub(crate) Arc<RwLock<Box<dyn crate::readlog::ReadLog>>>,
     pub(crate) Arc<RwLock<Revisions>>,
     pub(crate) Arc<AtomicBool>,
+    pub(crate) Arc<crate::readlog::Limiter>,
 );
+fn log_unavailable() -> crate::error::Refusal {
+    crate::error::Refusal::new(crate::error::NyCode::ReadLogUnavailable, "read log unavailable")
+}
 impl ReloadableLog {
     /// Whether the last audit write succeeded, initially true.
     pub(crate) fn last_write_ok(&self) -> bool { self.2.load(Ordering::Relaxed) }
+    /// Write pending refusal summaries whose period has elapsed.
+    pub(crate) fn flush_due(&self) -> Result<(), crate::error::Refusal> {
+        self.3.flush_due(&**self.0.read().map_err(|_| log_unavailable())?)
+    }
+    /// Write every pending refusal summary (shutdown).
+    pub(crate) fn flush_all(&self) -> Result<(), crate::error::Refusal> {
+        self.3.flush_all(&**self.0.read().map_err(|_| log_unavailable())?)
+    }
+    /// Replace the sink held by `slot` (the write-locked `self.0`): pending summaries go to
+    /// the old sink first, then the new limits apply with every bucket's level kept.
+    pub(crate) fn install(
+        &self,
+        slot: &mut Box<dyn crate::readlog::ReadLog>,
+        replacement: Box<dyn crate::readlog::ReadLog>,
+        sink: &crate::policy::ReadLogSink,
+    ) {
+        if self.3.flush_all(&**slot).is_err() {
+            eprintln!("readlog: refusal summary unavailable during read-log swap");
+        }
+        self.3.set_limits(sink);
+        *slot = replacement;
+    }
+    /// Read-log limiter and sink counters.
+    pub(crate) fn metrics(&self) -> Vec<(String, u64)> {
+        self.0.read().map(|sink| self.3.metrics(&**sink)).unwrap_or_default()
+    }
 }
 impl crate::readlog::ReadLog for ReloadableLog {
     fn write_lifecycle(&self, record: &crate::readlog::LifecycleRecord) -> Result<(), crate::error::Refusal> {
         let result = (|| {
-            self.0.read().map_err(|_| crate::error::Refusal::new(
-                crate::error::NyCode::ReadLogUnavailable, "read log unavailable"))?.write_lifecycle(record)
+            self.3.write_lifecycle(&**self.0.read().map_err(|_| log_unavailable())?, record)
         })();
         self.2.store(result.is_ok(), Ordering::Relaxed);
         result
     }
     fn write(&self, record: &crate::readlog::ReadLogRecord) -> Result<(), crate::error::Refusal> {
         let result = (|| {
-            let sink = self.0.read().map_err(|_| crate::error::Refusal::new(
-                crate::error::NyCode::ReadLogUnavailable, "read log unavailable"))?;
-            let revisions = self.1.read().map_err(|_| crate::error::Refusal::new(
-                crate::error::NyCode::ReadLogUnavailable, "read log unavailable"))?;
+            let sink = self.0.read().map_err(|_| log_unavailable())?;
+            let revisions = self.1.read().map_err(|_| log_unavailable())?;
             let mut stamped = record.clone();
             stamped.policy_revision.get_or_insert_with(|| revisions.policy.clone());
             stamped.config_revision.get_or_insert_with(|| revisions.config.clone());
-            sink.write(&stamped)
+            drop(revisions);
+            self.3.write(&**sink, &stamped)
         })();
         self.2.store(result.is_ok(), Ordering::Relaxed);
         result
+    }
+    fn admit(&self, principal: &crate::token::PrincipalId, route: &str) -> Result<(), crate::error::Refusal> {
+        self.3.admit(&**self.0.read().map_err(|_| log_unavailable())?, principal, route)
+    }
+    fn full(&self) -> bool {
+        self.0.read().map_or(true, |sink| sink.full())
     }
 }
 /// Owned schema connection driver, aborted on every exit path.
@@ -1054,6 +1092,18 @@ async fn run_inner(mut config: Config, #[cfg(feature = "kubernetes")] election_t
     let _reload = AbortTask(tokio::spawn(async move {
         reload_hub.run(reload_rx, Some(reload_config)).await
     }));
+    // Periodic suppressed-refusal summaries; the limiter writes only once a period elapses.
+    let shutdown_log = hub.log.clone();
+    let flush_hub = hub.clone();
+    let _readlog_flush = AbortTask(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            if flush_hub.log.flush_due().is_err() {
+                eprintln!("readlog: refusal summary unavailable");
+            }
+        }
+    }));
     let management = if config.management.is_some() || cfg!(unix) {
         let mut connect = HashMap::new();
         if let (Some(route), Some(upstream), Some((host, port))) = (
@@ -1179,6 +1229,9 @@ async fn run_inner(mut config: Config, #[cfg(feature = "kubernetes")] election_t
         }
     };
     if let Some(management) = management { management.wait().await; }
+    if shutdown_log.flush_all().is_err() {
+        eprintln!("readlog: refusal summary unavailable at shutdown");
+    }
     // Abort maintenance before releasing the runtime after all routes have drained.
     drop(maintenance);
     // Retain exclusive state ownership until all routes have drained.
@@ -1712,7 +1765,9 @@ mod tests {
         }
         let available = Arc::new(AtomicBool::new(true));
         let log = ReloadableLog(Arc::new(RwLock::new(Box::new(Sink(available.clone())))),
-            Arc::new(RwLock::new(Revisions::default())), Arc::new(AtomicBool::new(true)));
+            Arc::new(RwLock::new(Revisions::default())), Arc::new(AtomicBool::new(true)),
+            Arc::new(crate::readlog::Limiter::new(Arc::new(crate::readlog::SystemClock::new()),
+                &crate::policy::ReadLogSink::Stdout)));
         let lifecycle = LifecycleRecord { policy: None,
             kind: LifecycleKind::SessionEnded, at_ms: 1, principal: String::new(), session: None,
             route: None, connection: None, actor: LifecycleActor::System, reason: "requested",
@@ -1761,7 +1816,7 @@ mod tests {
             crate::token::SessionId::random().to_hex()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let sink = |path| ReadLogSink::File {
+        let sink = |path| ReadLogSink::File { limits: Default::default(),
             path,
             max_bytes: 10,
             max_files: 10,
@@ -1775,7 +1830,7 @@ mod tests {
         assert_eq!(readlog_key(&missing), missing);
         assert_ne!(
             readlog_key(&plain),
-            readlog_key(&ReadLogSink::File {
+            readlog_key(&ReadLogSink::File { limits: Default::default(),
                 path: dir.as_path().join("read.log"),
                 max_bytes: 11,
                 max_files: 10,
@@ -1855,7 +1910,7 @@ mod tests {
         use crate::policy::{ReadLogSink, ServicePolicySettings};
         let base = std::env::temp_dir();
         let service = ServicePolicySettings {
-            readlog: Some(ReadLogSink::File {
+            readlog: Some(ReadLogSink::File { limits: Default::default(),
                 path: std::fs::canonicalize(&base).unwrap().join("gd88-audit.log"),
                 max_bytes: 100 * 1024 * 1024,
                 max_files: 10,

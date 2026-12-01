@@ -85,7 +85,7 @@ Do not retry refused query shapes with different spelling, casts or functions to
 - NY006: statement kind not allowed through the gateway. Use a supported statement within your grant.
 - NY007: tokenize limit reached. Stop tokenizing and tell the user; do not open sessions to evade limits.
 - NY008: schema snapshot is stale. Ask the operator to restore a fresh snapshot before retrying.
-- NY009: read log unavailable. Ask the operator to restore the sink before retrying.
+- NY009: read log unavailable. Ask the operator to restore the sink before retrying. "read log quota exhausted for this principal" means stop sending statements for now; repeating them does not help.
 - NY010: protocol feature not allowed through the gateway. Use a supported driver/query mode.
 - NY011: access session ended. Stop using its credentials and tokens; ask for authorized
   replacement access, then read fresh tokens if a new scope is created.
