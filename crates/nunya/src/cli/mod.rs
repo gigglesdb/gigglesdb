@@ -63,21 +63,21 @@ fn load_policy(
     path: &Path,
     service: &crate::policy::ServicePolicySettings,
     implicit: bool,
-) -> Result<(crate::policy::Policy, bool), Vec<String>> {
-    let (bytes, builtin) = match std::fs::read(path) {
+) -> Result<crate::policy::PolicyDocument, Vec<String>> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) if implicit && bytes.is_empty() => {
             return Err(vec![format!(
                 "default policy file unavailable or empty: {}",
                 path.display()
             )]);
         }
-        Ok(bytes) => (bytes, false),
+        Ok(bytes) => bytes,
         Err(error) if implicit && error.kind() == io::ErrorKind::NotFound => {
-            (crate::first_run::DEFAULT_POLICY.to_vec(), true)
+            crate::first_run::DEFAULT_POLICY.to_vec()
         }
         Err(_) => return Err(vec![format!("policy file unavailable: {}", path.display())]),
     };
-    crate::serve::parse_policy_bytes(path, &bytes, service).map(|doc| (doc.policy, builtin)).map_err(|errors| {
+    crate::serve::parse_policy_bytes(path, &bytes, service).map_err(|errors| {
         errors
             .into_iter()
             .map(|e| e.to_string())
@@ -114,32 +114,34 @@ async fn validate(path: &Path) -> Result<(), Vec<String>> {
     let spanner_policy = cfg.spanner_policy.as_deref().map(|path| {
         load_policy(path, &cfg.policy_settings, cfg.spanner_policy_is_default)
     }).transpose()?;
-    if let (Some((pg, _)), Some((spanner, _))) = (&postgres_policy, &spanner_policy)
-        && crate::serve::readlog_key(&pg.readlog) != crate::serve::readlog_key(&spanner.readlog)
+    if let (Some(pg), Some(spanner)) = (&postgres_policy, &spanner_policy)
+        && crate::serve::readlog_key(&pg.policy.readlog) != crate::serve::readlog_key(&spanner.policy.readlog)
     {
         return Err(vec!["policy files name different read logs".into()]);
     }
-    let (policy, _) = postgres_policy
+    let doc = postgres_policy
         .as_ref()
         .or(spanner_policy.as_ref())
         .ok_or_else(|| vec!["route policy unavailable".into()])?;
-    check_readlog(&policy.readlog).map_err(|_| vec!["read log unavailable".into()])?;
-    // The built-in policy has no catalog-bound declarations to validate.
-    if let (Some(upstream), Some((policy, false))) = (cfg.upstream_config(), &postgres_policy) {
+    check_readlog(&doc.policy.readlog).map_err(|_| vec!["read log unavailable".into()])?;
+    // Every policy, the built-in default included, is checked against the
+    // catalog exactly as serve checks it, so that a policy serve refuses
+    // (for example over a trigger reading a tokenized column) fails here too.
+    if let (Some(upstream), Some(doc)) = (cfg.upstream_config(), &postgres_policy) {
         let schema = crate::serve::connect_schema(&upstream)
             .await
             .map_err(|e| vec![e])?;
         let snapshot = crate::serve::snapshot(&schema.client, &cfg)
             .await
             .map_err(|e| vec![e.to_string()])?;
-        crate::policy::validate::validate(policy, &snapshot).map_err(|errors| {
+        crate::policy::validate::check_route(doc, &snapshot).map_err(|errors| {
             errors
                 .into_iter()
                 .map(|e| e.to_string())
                 .collect::<Vec<_>>()
         })?;
     }
-    if let (Some(section), Some((policy, false))) = (&cfg.spanner_native, &spanner_policy) {
+    if let (Some(section), Some(doc)) = (&cfg.spanner_native, &spanner_policy) {
         let upstream = crate::spanner_serve::resolve_upstream(section).map_err(|e| vec![e])?;
         let runner =
             crate::spanner::catalog::CatalogRunner::new(&upstream, section.database.clone())
@@ -148,7 +150,7 @@ async fn validate(path: &Path) -> Result<(), Vec<String>> {
         let snapshot = crate::schema::spanner_gsql::load_gsql_snapshot(&runner, 0)
             .await
             .map_err(|_| vec!["spanner: catalog unavailable".into()])?;
-        crate::policy::validate::validate(policy, &snapshot).map_err(|errors| {
+        crate::policy::validate::check_route(doc, &snapshot).map_err(|errors| {
             errors
                 .into_iter()
                 .map(|e| e.to_string())
@@ -259,12 +261,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.as_path().join("policy.toml");
         std::fs::write(&path, "[readlog]\nsink='file'\npath='./read.log'\n").unwrap();
-        let (checked, builtin) =
+        let checked =
             load_policy(&path, &crate::policy::ServicePolicySettings::default(), false).unwrap();
-        assert!(!builtin);
         let served =
             crate::serve::parse_policy_bytes(&path, &std::fs::read(&path).unwrap(), &crate::policy::ServicePolicySettings::default()).unwrap();
-        assert_eq!(checked.readlog, served.policy.readlog);
+        assert_eq!(checked, served);
+        let checked = checked.policy;
         let absolute = crate::policy::ReadLogSink::File {
             path: dir.as_path().join("read.log"),
             max_bytes: 104857600,

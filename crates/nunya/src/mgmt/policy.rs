@@ -124,8 +124,7 @@ pub trait PolicySource: Send + Sync {
             if !messages.is_empty() && messages.iter().all(|m| (m.starts_with("readlog:") || m.starts_with("snapshot_max_age_ms:")) && m.ends_with("moved to the service config")) { PolicyError::Code(422, "infrastructure_setting") } else { PolicyError::Invalid(messages) }
         })?;
         if std::mem::discriminant(&draft.policy.readlog) != std::mem::discriminant(&doc.policy.readlog) || draft.policy.snapshot_max_age_ms != doc.policy.snapshot_max_age_ms { return Err(PolicyError::Code(422, "infrastructure_setting")); }
-        let policy = crate::policy::effective::served_policy(&draft, &snapshot, &bindings);
-        crate::policy::validate::validate_dependents(&policy, &snapshot).map_err(|e| PolicyError::Invalid(e.into_iter().map(|e| e.message).collect()))?;
+        crate::policy::validate::served_dependents(&draft, &snapshot, &bindings).map_err(|e| PolicyError::Invalid(e.into_iter().map(|e| e.message).collect()))?;
         Ok(draft)
     }
     /// Policy owner.

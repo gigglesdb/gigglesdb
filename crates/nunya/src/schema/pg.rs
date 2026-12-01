@@ -40,6 +40,10 @@ const COLUMNS: &str = "SELECT a.attname::text,pg_catalog.format_type(a.atttypid,
 const PRIMARY_KEY: &str = "SELECT a.attname::text FROM pg_catalog.pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum,ord) JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum WHERE i.indrelid=$1 AND i.indisprimary AND k.ord<=i.indnkeyatts ORDER BY k.ord";
 const DEPENDENTS: &str = "SELECT 'trigger'::text,tgname::text FROM pg_catalog.pg_trigger WHERE tgrelid=$1 AND NOT tgisinternal UNION ALL SELECT 'rule',rulename::text FROM pg_catalog.pg_rewrite WHERE ev_class=$1 AND rulename<>'_RETURN' UNION ALL SELECT 'policy',polname::text FROM pg_catalog.pg_policy WHERE polrelid=$1 ORDER BY 1,2";
 const VIEW_READS: &str = "SELECT DISTINCT n.nspname::text,c.relname::text,a.attname::text FROM pg_catalog.pg_rewrite r JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_rewrite'::regclass AND d.objid=r.oid AND d.refclassid='pg_catalog.pg_class'::regclass JOIN pg_catalog.pg_class c ON c.oid=d.refobjid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND (d.refobjsubid=0 OR a.attnum=d.refobjsubid) WHERE r.ev_class=$1 AND d.refobjid<>r.ev_class ORDER BY 1,2,3";
+// A generated column depends on each column its expression reads (on the column
+// itself in PostgreSQL 12+, on its pg_attrdef row for defaults). A whole-row
+// reference (refobjsubid 0) reads every column.
+const GENERATED_READS: &str = "SELECT DISTINCT g.attname::text,a.attname::text FROM pg_catalog.pg_attribute g JOIN pg_catalog.pg_attrdef ad ON ad.adrelid=g.attrelid AND ad.adnum=g.attnum JOIN pg_catalog.pg_depend d ON d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=g.attrelid AND ((d.classid='pg_catalog.pg_attrdef'::regclass AND d.objid=ad.oid) OR (d.classid='pg_catalog.pg_class'::regclass AND d.objid=g.attrelid AND d.objsubid=g.attnum)) JOIN pg_catalog.pg_attribute a ON a.attrelid=g.attrelid AND a.attnum>0 AND NOT a.attisdropped AND (d.refobjsubid=0 OR a.attnum=d.refobjsubid) WHERE g.attrelid=$1 AND g.attnum>0 AND NOT g.attisdropped AND g.attgenerated<>'' AND a.attnum<>g.attnum ORDER BY 1,2";
 const ROUTINES: &str = "SELECT p.proname::text FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=ANY($1::text[]) UNION SELECT o.oprname::text FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace n ON n.oid=o.oprnamespace WHERE n.nspname=ANY($1::text[]) ORDER BY 1";
 /// Capture a consistent snapshot; the supplied client must be idle and exclusively used.
 pub async fn load_pg_snapshot(
@@ -127,15 +131,15 @@ pub async fn load_pg_snapshot(
                     column: c.name.clone(),
                 })
                 .collect();
-            for c in &columns {
-                if c.generated.is_some() {
-                    dependents.push(DependentObject {
-                        kind: DependentKind::GeneratedColumn,
-                        name: format!("{name}.{}", c.name),
-                        reads: reads.clone(),
-                        writes_table: None,
-                    });
-                }
+            if columns.iter().any(|c| c.generated.is_some()) {
+                let rows = client
+                    .query(GENERATED_READS, &[&oid])
+                    .await
+                    .map_err(|_| unavailable())?
+                    .iter()
+                    .map(|r| Ok((get::<String>(r, 0)?, get::<String>(r, 1)?)))
+                    .collect::<Result<Vec<_>, Refusal>>()?;
+                dependents.extend(generated_dependents(&schema, &name, &columns, &rows));
             }
             for r in client
                 .query(DEPENDENTS, &[&oid])
@@ -213,6 +217,32 @@ pub async fn load_pg_snapshot(
     rollback.armed = false;
     result
 }
+/// Record each generated column with exactly the columns `pg_depend` says it reads.
+fn generated_dependents(
+    schema: &str,
+    table: &str,
+    columns: &[Column],
+    rows: &[(String, String)],
+) -> Vec<DependentObject> {
+    columns
+        .iter()
+        .filter(|c| c.generated.is_some())
+        .map(|c| DependentObject {
+            kind: DependentKind::GeneratedColumn,
+            name: super::generated_name(schema, table, &c.name),
+            reads: rows
+                .iter()
+                .filter(|(generated, read)| *generated == c.name && *read != c.name)
+                .map(|(_, read)| ColumnRef {
+                    schema: schema.into(),
+                    table: table.into(),
+                    column: read.clone(),
+                })
+                .collect(),
+            writes_table: None,
+        })
+        .collect()
+}
 /// Map internal and formatted PostgreSQL type names, preserving unsupported types.
 pub fn map_pg_type(
     typname: &str,
@@ -270,8 +300,142 @@ fn map_pg_type_with_element(
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    /// Generic generated-column schema as the PostgreSQL loader records it,
+    /// with reads taken from catalog dependency rows.
+    type TestColumn<'a> = (&'a str, ColumnType, Option<&'a str>);
+    type TestTable<'a> = (&'a str, u32, &'a [TestColumn<'a>], &'a [(&'a str, &'a str)]);
+    pub(crate) fn generated_snapshot() -> Snapshot {
+        let tables: [TestTable; 3] = [
+            (
+                "coupons",
+                501,
+                &[
+                    ("id", ColumnType::Int8, None),
+                    ("code", ColumnType::Text, None),
+                    ("code_lower", ColumnType::Text, Some("lower(code)")),
+                ],
+                &[("code_lower", "code")],
+            ),
+            (
+                "events",
+                502,
+                &[
+                    ("id", ColumnType::Int8, None),
+                    ("payload", ColumnType::Jsonb, None),
+                    ("kind", ColumnType::Text, Some("(payload ->> 'kind'::text)")),
+                ],
+                &[("kind", "payload")],
+            ),
+            (
+                "people",
+                503,
+                &[
+                    ("id", ColumnType::Int8, None),
+                    ("first_name", ColumnType::Text, None),
+                    ("last_name", ColumnType::Text, None),
+                    (
+                        "full_name",
+                        ColumnType::Text,
+                        Some("((first_name || ' '::text) || last_name)"),
+                    ),
+                ],
+                &[("full_name", "first_name"), ("full_name", "last_name")],
+            ),
+        ];
+        let mut relations = vec![];
+        let mut dependents = vec![];
+        let mut ids = std::collections::BTreeMap::new();
+        for (table, oid, columns, rows) in tables {
+            let columns: Vec<Column> = columns
+                .iter()
+                .map(|(name, ty, generated)| Column {
+                    name: (*name).into(),
+                    ty: ty.clone(),
+                    nullable: true,
+                    generated: generated.map(Into::into),
+                    default: None,
+                })
+                .collect();
+            for (attnum, column) in (1i16..).zip(&columns) {
+                ids.insert(
+                    ColumnRef {
+                        schema: "public".into(),
+                        table: table.into(),
+                        column: column.name.clone(),
+                    },
+                    ColumnId::Pg {
+                        relation_oid: oid,
+                        attnum,
+                    },
+                );
+            }
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(g, r)| ((*g).to_owned(), (*r).to_owned()))
+                .collect();
+            dependents.extend(generated_dependents("public", table, &columns, &rows));
+            relations.push(Relation {
+                schema: "public".into(),
+                name: table.into(),
+                kind: RelationKind::Table,
+                columns,
+                view_definition: None,
+                primary_key: vec!["id".into()],
+            });
+        }
+        Snapshot::new(relations, dependents, vec!["public".into()], 0).with_column_ids(ids)
+    }
+    fn column(name: &str, generated: Option<&str>) -> Column {
+        Column {
+            name: name.into(),
+            ty: ColumnType::Text,
+            nullable: true,
+            generated: generated.map(Into::into),
+            default: None,
+        }
+    }
+    #[test]
+    fn generated_reads_follow_catalog_dependencies() {
+        let columns = [
+            column("code", None),
+            column("code_lower", Some("lower(code)")),
+            column("first_name", None),
+            column("last_name", None),
+            column("full_name", Some("((first_name || ' '::text) || last_name)")),
+            column("constant", Some("1")),
+        ];
+        let rows: Vec<_> = [
+            ("code_lower", "code"),
+            ("full_name", "first_name"),
+            ("full_name", "last_name"),
+            ("full_name", "full_name"),
+        ]
+        .into_iter()
+        .map(|(g, r)| (g.to_owned(), r.to_owned()))
+        .collect();
+        let found = generated_dependents("public", "people", &columns, &rows);
+        let reads = |name: &str| {
+            found
+                .iter()
+                .find(|d| d.name == format!("public.people.{name}"))
+                .unwrap()
+                .reads
+                .iter()
+                .map(|c| c.column.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|d| d.kind == DependentKind::GeneratedColumn));
+        assert_eq!(reads("code_lower"), ["code"]);
+        assert_eq!(reads("full_name"), ["first_name", "last_name"]);
+        assert!(reads("constant").is_empty());
+        assert!(found[0].reads.iter().all(|c| c.schema == "public" && c.table == "people"));
+        for part in ["pg_catalog.pg_depend", "attgenerated", "refobjsubid=0", "a.attnum<>g.attnum"] {
+            assert!(GENERATED_READS.contains(part), "{part}");
+        }
+    }
     #[test]
     fn loader_maps_enum_array() {
         assert_eq!(

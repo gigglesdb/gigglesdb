@@ -178,9 +178,10 @@ pub fn validate(policy: &Policy, snapshot: &Snapshot) -> Result<(), Vec<PolicyEr
             }
         }
     }
-    if let Err(dependent_errors) = validate_dependents(policy, snapshot) {
-        errors.extend(dependent_errors);
-    }
+    // Generated columns are checked against the whole document (route default
+    // and inheritance) by validate_generated and against the served policy by
+    // validate_dependents; a sparse policy alone cannot judge them.
+    errors.extend(dependent_errors(policy, snapshot, false));
     if errors.is_empty() {
         Ok(())
     } else {
@@ -188,34 +189,150 @@ pub fn validate(policy: &Policy, snapshot: &Snapshot) -> Result<(), Vec<PolicyEr
     }
 }
 
-/// Refuse dependents that can copy protected columns outside the gateway.
-pub fn validate_dependents(policy: &Policy, snapshot: &Snapshot) -> Result<(), Vec<PolicyError>> {
-    let mut errors = Vec::new();
+fn protected(treatment: Option<&Treatment>) -> Option<&'static str> {
+    match treatment {
+        Some(Treatment::Blind { .. }) => Some("blind"),
+        Some(Treatment::Masked { .. }) => Some("masked"),
+        Some(Treatment::Show) | None => None,
+    }
+}
+
+/// One names-only line per offending column, sorted so that each table's lines
+/// are together.
+fn dependent_errors(policy: &Policy, snapshot: &Snapshot, generated: bool) -> Vec<PolicyError> {
+    let mut lines = std::collections::BTreeSet::new();
     for dependent in &snapshot.dependents {
-        if dependent.kind == DependentKind::View {
+        if matches!(dependent.kind, DependentKind::View | DependentKind::GeneratedColumn) {
             continue;
         }
         for column in &dependent.reads {
-            let treatment = match policy.treatment(column) {
-                Some(Treatment::Blind { .. }) => "blind",
-                Some(Treatment::Masked { .. }) => "masked",
-                Some(Treatment::Show) | None => continue,
+            let Some(treatment) = protected(policy.treatment(column)) else {
+                continue;
             };
-            errors.push(PolicyError {
-                message: format!(
-                    "{} {} reads {treatment} column {}; Nunya cannot see what it copies",
-                    dependent_kind(&dependent.kind),
-                    dependent.name,
-                    column_name(column)
+            let kind = dependent_kind(&dependent.kind);
+            lines.insert((
+                (column.schema.clone(), column.table.clone()),
+                format!(
+                    "{kind} {} reads {treatment} column {}; Nunya cannot see what it copies: show {} or remove the {kind}",
+                    dependent.name, column.column, column.column
                 ),
-            });
+            ));
         }
     }
+    if generated {
+        // Inheritance makes every unlisted generated column at least as strict
+        // as what it reads, so only an explicitly shown one can copy values out.
+        for (column, reads) in snapshot.generated_reads() {
+            if !matches!(policy.treatment(&column), Some(Treatment::Show)) {
+                continue;
+            }
+            for read in reads {
+                let Some(treatment) = protected(policy.treatment(&read)) else {
+                    continue;
+                };
+                lines.insert((
+                    (column.schema.clone(), column.table.clone()),
+                    format!(
+                        "generated column {} reads {treatment} column {} but is shown by rule; remove its show rule so it inherits {treatment}, or show {}",
+                        column.column, read.column, read.column
+                    ),
+                ));
+            }
+        }
+    }
+    lines
+        .into_iter()
+        .map(|((schema, table), line)| PolicyError {
+            message: format!("table {schema}.{table}: {line}"),
+        })
+        .collect()
+}
+
+/// Refuse dependents of a served policy that can copy protected columns outside
+/// the gateway: triggers, rules, row policies and change streams reading a blind
+/// or masked column, and shown generated columns reading one.
+pub fn validate_dependents(policy: &Policy, snapshot: &Snapshot) -> Result<(), Vec<PolicyError>> {
+    let errors = dependent_errors(policy, snapshot, true);
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
     }
+}
+
+/// Refuse a generated column whose own rule is weaker than the strictest column
+/// its expression reads (directly or through other generated columns).
+/// Generated columns without a rule inherit instead; see `effective`.
+pub fn validate_generated(
+    doc: &PolicyDocument,
+    snapshot: &Snapshot,
+    bindings: &super::bindings::RouteBindings,
+) -> Result<(), Vec<PolicyError>> {
+    use super::effective::{Strictness, declared_class, generated_sources};
+    let mut lines = std::collections::BTreeSet::new();
+    for (column, (source, read)) in generated_sources(doc, snapshot, bindings) {
+        let Some(own) = declared_class(doc, snapshot, bindings, &column) else {
+            continue;
+        };
+        if own >= source {
+            continue;
+        }
+        let rule = if doc.json_paths.iter().any(|rule| rule.column == column) {
+            "json_path rules"
+        } else if doc.links.iter().any(|link| link.fields.contains(&column)) {
+            "link"
+        } else if own == Strictness::Show {
+            "show rule"
+        } else {
+            "blind rule"
+        };
+        let fix = match own {
+            Strictness::Show => format!("show {}", read.column),
+            Strictness::Blind | Strictness::Masked => format!("make {} blind", read.column),
+        };
+        lines.insert((
+            (column.schema.clone(), column.table.clone()),
+            format!(
+                "generated column {} reads {} column {} but is {} by its {rule}; remove its {rule} so it inherits {}, or {fix}",
+                column.column,
+                source.word(),
+                read.column,
+                own.word(),
+                source.word(),
+            ),
+        ));
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    Err(lines
+        .into_iter()
+        .map(|((schema, table), line)| PolicyError {
+            message: format!("table {schema}.{table}: {line}"),
+        })
+        .collect())
+}
+
+/// Compile the policy a route serves and refuse unsafe dependents; `serve`,
+/// reloads, draft validation and `nunya policy check` all call this.
+pub fn served_dependents(
+    doc: &PolicyDocument,
+    snapshot: &Snapshot,
+    bindings: &super::bindings::RouteBindings,
+) -> Result<Policy, Vec<PolicyError>> {
+    let policy = super::effective::served_policy(doc, snapshot, bindings);
+    validate_dependents(&policy, snapshot)?;
+    Ok(policy)
+}
+
+/// Validate a route policy as `serve` does when it first starts the route:
+/// the declarations, then the dependents of the policy it would serve with
+/// freshly allocated bindings.
+pub fn check_route(doc: &PolicyDocument, snapshot: &Snapshot) -> Result<Vec<PolicyWarning>, Vec<PolicyError>> {
+    let none = super::bindings::RouteBindings::default();
+    let warnings = validate_document(doc, snapshot, &none)?;
+    served_dependents(doc, snapshot, &super::bindings::project_fresh(doc, snapshot))?;
+    Ok(warnings)
 }
 
 /// A names-only advisory about a valid identity-anchored declaration.
@@ -265,6 +382,7 @@ pub fn validate_document(
         }
     }
     if let Err(other) = validate(&doc.policy, snapshot) { errors.extend(other); }
+    if let Err(other) = validate_generated(doc, snapshot, bindings) { errors.extend(other); }
     if let Err(other) = validate_links(doc, snapshot) { errors.extend(other); }
     if errors.is_empty() { Ok(warnings) } else { Err(errors) }
 }
@@ -546,7 +664,7 @@ mod tests {
         assert!(has(
             &policy,
             &snapshot,
-            "trigger audit_email reads blind column public.customers.c0"
+            "table public.customers: trigger audit_email reads blind column c0; Nunya cannot see what it copies: show c0 or remove the trigger"
         ));
         snapshot.dependents[0].kind = DependentKind::View;
         assert!(validate(&policy, &snapshot).is_ok());
@@ -728,5 +846,172 @@ mod tests {
             );
             assert_eq!(validate_links(&doc, &snapshot).is_ok(), ty.is_textual());
         }
+    }
+}
+
+/// Generated-column inheritance and validation over the loaders' generic schema.
+#[cfg(test)]
+mod generated_tests {
+    use super::*;
+    use crate::{
+        policy::{
+            RouteDefault,
+            bindings::{RouteBindings, project_fresh},
+            effective::{Effective, Origin, effective_all},
+            file::parse_policy_document,
+        },
+        schema::{Column, DependentObject, pg, spanner_gsql, spanner_pg},
+    };
+    fn default_doc() -> PolicyDocument {
+        parse_policy_document(std::str::from_utf8(crate::first_run::DEFAULT_POLICY).unwrap()).unwrap()
+    }
+    fn column(schema: &str, table: &str, column: &str) -> ColumnRef {
+        ColumnRef { schema: schema.into(), table: table.into(), column: column.into() }
+    }
+    fn coupons(column: &str) -> ColumnRef {
+        self::column("public", "coupons", column)
+    }
+    fn messages(result: Result<Vec<PolicyWarning>, Vec<PolicyError>>) -> Vec<String> {
+        result.unwrap_err().into_iter().map(|e| e.message).collect()
+    }
+    async fn loaded() -> Vec<Snapshot> {
+        vec![
+            spanner_gsql::tests::generated_snapshot().await,
+            spanner_pg::tests::generated_snapshot().await,
+            pg::tests::generated_snapshot(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn default_policy_serves_generated_columns_blind_in_their_own_domains() {
+        let doc = default_doc();
+        assert_eq!(doc.route_default, RouteDefault::Tokenize);
+        for snapshot in loaded().await {
+            let schema = snapshot.relations[0].schema.clone();
+            assert_eq!(check_route(&doc, &snapshot).unwrap(), vec![]);
+            let served = served_dependents(&doc, &snapshot, &project_fresh(&doc, &snapshot)).unwrap();
+            for (table, generated, source) in [
+                ("coupons", "code_lower", "code"),
+                ("events", "kind", "payload"),
+                ("people", "full_name", "first_name"),
+            ] {
+                let generated = column(&schema, table, generated);
+                let domain = served.domain_of(&generated).expect("generated column is blind");
+                assert_ne!(served.domain_of(&column(&schema, table, source)), Some(domain));
+            }
+            // An unlisted JSON column has no codec, but its generated text value does.
+            assert_eq!(
+                served.treatment(&column(&schema, "events", "payload")),
+                Some(&Treatment::Masked { placeholder: None })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn generated_columns_take_the_strictest_class_they_read() {
+        let snapshot = pg::tests::generated_snapshot();
+        let fresh = |doc: &PolicyDocument| project_fresh(doc, &snapshot);
+        // Masked beats blind: code is masked, so code_lower is withheld too.
+        let mut doc = default_doc();
+        doc.policy.columns.insert(coupons("code"), Treatment::Masked { placeholder: Some("x".into()) });
+        let all = effective_all(&doc, &snapshot, &fresh(&doc));
+        assert_eq!(all[&coupons("code_lower")], (Effective::Masked { placeholder: None }, Origin::Generated));
+        assert!(check_route(&doc, &snapshot).is_ok());
+        // Under the show default nothing protected is read, so it stays shown.
+        doc.route_default = RouteDefault::Show;
+        doc.policy.columns.clear();
+        let all = effective_all(&doc, &snapshot, &RouteBindings::default());
+        assert_eq!(all[&coupons("code_lower")], (Effective::Show, Origin::RouteDefault));
+        // A blind source under the show default: tokenized in its own private
+        // domain when one is bound, otherwise withheld.
+        let domain = DomainName("codes".into());
+        doc.policy.domains.insert(domain.clone(), crate::policy::DomainSettings {
+            tokenize: crate::policy::TokenizeSetting::Off,
+            range: None,
+        });
+        doc.policy.columns.insert(coupons("code"), Treatment::Blind { domain: domain.clone() });
+        let all = effective_all(&doc, &snapshot, &RouteBindings::default());
+        assert_eq!(all[&coupons("code_lower")], (Effective::Masked { placeholder: None }, Origin::Generated));
+        let mut tokenize = doc.clone();
+        tokenize.route_default = RouteDefault::Tokenize;
+        let bound = fresh(&tokenize);
+        let all = effective_all(&doc, &snapshot, &bound);
+        assert!(matches!(&all[&coupons("code_lower")],
+            (Effective::BlindPrivate { domain: own }, Origin::Generated) if *own != domain));
+        assert!(check_route(&doc, &snapshot).is_ok());
+    }
+
+    #[test]
+    fn inheritance_follows_generated_columns_transitively() {
+        let mut snapshot = pg::tests::generated_snapshot();
+        snapshot.relations[0].columns.push(Column {
+            name: "code_key".into(),
+            ty: ColumnType::Text,
+            nullable: true,
+            generated: Some("upper(code_lower)".into()),
+            default: None,
+        });
+        snapshot.dependents.push(DependentObject {
+            kind: DependentKind::GeneratedColumn,
+            name: "public.coupons.code_key".into(),
+            reads: vec![coupons("code_lower")],
+            writes_table: None,
+        });
+        let mut doc = default_doc();
+        doc.route_default = RouteDefault::Show;
+        doc.policy.columns.insert(coupons("code"), Treatment::Masked { placeholder: None });
+        let all = effective_all(&doc, &snapshot, &RouteBindings::default());
+        assert_eq!(all[&coupons("code_key")], (Effective::Masked { placeholder: None }, Origin::Generated));
+        // Showing the middle column explicitly is refused, and so is the end.
+        doc.policy.columns.insert(coupons("code_key"), Treatment::Show);
+        assert_eq!(messages(check_route(&doc, &snapshot)), [
+            "table public.coupons: generated column code_key reads masked column code but is shown by its show rule; remove its show rule so it inherits masked, or show code",
+        ]);
+    }
+
+    #[test]
+    fn explicit_rules_weaker_than_a_read_column_are_refused() {
+        let snapshot = pg::tests::generated_snapshot();
+        let mut doc = default_doc();
+        doc.policy.columns.insert(coupons("code_lower"), Treatment::Show);
+        let expected = "table public.coupons: generated column code_lower reads blind column code but is shown by its show rule; remove its show rule so it inherits blind, or show code";
+        assert_eq!(messages(check_route(&doc, &snapshot)), [expected]);
+        // Showing the source too makes the rule safe.
+        doc.policy.columns.insert(coupons("code"), Treatment::Show);
+        assert!(check_route(&doc, &snapshot).is_ok());
+        // A blind rule reading a masked column is weaker as well.
+        let domain = DomainName("codes".into());
+        doc.policy.domains.insert(domain.clone(), crate::policy::DomainSettings {
+            tokenize: crate::policy::TokenizeSetting::Off,
+            range: None,
+        });
+        doc.policy.columns.insert(coupons("code"), Treatment::Masked { placeholder: None });
+        doc.policy.columns.insert(coupons("code_lower"), Treatment::Blind { domain });
+        assert_eq!(messages(check_route(&doc, &snapshot)), [
+            "table public.coupons: generated column code_lower reads masked column code but is blind by its blind rule; remove its blind rule so it inherits masked, or make code blind",
+        ]);
+        // A stricter rule than its reads is always accepted.
+        doc.policy.columns.insert(coupons("code_lower"), Treatment::Masked { placeholder: None });
+        assert!(check_route(&doc, &snapshot).is_ok());
+    }
+
+    #[test]
+    fn dependents_errors_are_one_line_per_column_grouped_by_table() {
+        let mut snapshot = pg::tests::generated_snapshot();
+        for (table, read) in [("people", "last_name"), ("coupons", "code"), ("people", "first_name")] {
+            snapshot.dependents.push(DependentObject {
+                kind: DependentKind::Trigger,
+                name: format!("audit_{table}"),
+                reads: vec![column("public", table, read)],
+                writes_table: None,
+            });
+        }
+        let errors = messages(check_route(&default_doc(), &snapshot));
+        assert_eq!(errors, [
+            "table public.coupons: trigger audit_coupons reads blind column code; Nunya cannot see what it copies: show code or remove the trigger",
+            "table public.people: trigger audit_people reads blind column first_name; Nunya cannot see what it copies: show first_name or remove the trigger",
+            "table public.people: trigger audit_people reads blind column last_name; Nunya cannot see what it copies: show last_name or remove the trigger",
+        ]);
+        assert!(errors.iter().all(|e| !e.contains('\n')));
     }
 }

@@ -53,7 +53,7 @@ fn reads(r: &Relation) -> Vec<ColumnRef> {
         })
         .collect()
 }
-/// Capture the GoogleSQL catalog, conservatively recording dependencies.
+/// Capture the GoogleSQL catalog, recording the columns each dependent reads.
 pub async fn load_gsql_snapshot(
     runner: &dyn SqlRunner,
     now_unix_ms: u64,
@@ -166,12 +166,20 @@ pub async fn load_gsql_snapshot(
         if r.kind == RelationKind::View && r.view_definition.is_none() {
             return Err(unavailable());
         }
+        let names: Vec<&str> = r.columns.iter().map(|c| c.name.as_str()).collect();
         for c in &r.columns {
-            if c.generated.is_some() {
+            if let Some(expression) = &c.generated {
                 dependents.push(DependentObject {
                     kind: DependentKind::GeneratedColumn,
-                    name: format!("{}.{}.{}", r.schema, r.name, c.name),
-                    reads: reads(r),
+                    name: super::generated_name(&r.schema, &r.name, &c.name),
+                    reads: super::generated::generated_reads(
+                        &r.schema,
+                        &r.name,
+                        &c.name,
+                        expression,
+                        super::generated::Dialect::GoogleSql,
+                        &names,
+                    ),
                     writes_table: None,
                 });
             }
@@ -245,7 +253,7 @@ pub fn map_spanner_type(t: &str) -> ColumnType {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     struct Fake {
         fail: Option<&'static str>,
@@ -349,14 +357,25 @@ mod tests {
         assert_eq!(r.primary_key, vec!["Email"]);
         assert_eq!(r.columns[0].default.as_deref(), Some("'default'"));
         assert!(!r.columns[0].nullable);
-        for kind in [
-            DependentKind::GeneratedColumn,
-            DependentKind::View,
-            DependentKind::Rule,
-        ] {
+        for kind in [DependentKind::View, DependentKind::Rule] {
             let d = s.dependents.iter().find(|d| d.kind == kind).unwrap();
             assert_eq!(d.reads.len(), 2);
         }
+        // The expression `1` names no column, so it falls back to every other column.
+        let generated = s
+            .dependents
+            .iter()
+            .find(|d| d.kind == DependentKind::GeneratedColumn)
+            .unwrap();
+        assert_eq!(generated.name, ".Users.Generated");
+        assert_eq!(
+            generated.reads,
+            [ColumnRef {
+                schema: "".into(),
+                table: "Users".into(),
+                column: "Email".into()
+            }]
+        );
         assert!(s.dependents.iter().any(|d| d.name == "change_stream:audit"));
         assert_eq!(
             load_gsql_snapshot(
@@ -380,6 +399,70 @@ mod tests {
                 NyCode::SchemaStale
             );
         }
+    }
+    /// Answers the column query with fixed rows and every other query with none.
+    struct Generated(Vec<Vec<Option<String>>>);
+    impl SqlRunner for Generated {
+        fn query<'a>(&'a self, sql: &'a str) -> QueryResult<'a> {
+            Box::pin(async move {
+                Ok(match sql {
+                    TABLES => ["coupons", "events", "people"]
+                        .into_iter()
+                        .map(|t| row(&["", t, "BASE TABLE"]))
+                        .collect(),
+                    COLUMNS => self.0.clone(),
+                    _ => vec![],
+                })
+            })
+        }
+    }
+    /// Generic generated-column schema used by the loader and policy tests.
+    pub(crate) fn generated_rows() -> Vec<Vec<Option<String>>> {
+        [
+            ("coupons", "id", "1", "INT64", None),
+            ("coupons", "code", "2", "STRING(MAX)", None),
+            ("coupons", "code_lower", "3", "STRING(MAX)", Some("LOWER(code)")),
+            ("events", "id", "1", "INT64", None),
+            ("events", "payload", "2", "JSON", None),
+            ("events", "kind", "3", "STRING(MAX)", Some("JSON_VALUE(payload, '$.kind')")),
+            ("people", "id", "1", "INT64", None),
+            ("people", "first_name", "2", "STRING(MAX)", None),
+            ("people", "last_name", "3", "STRING(MAX)", None),
+            ("people", "full_name", "4", "STRING(MAX)", Some("CONCAT(first_name, ' ', last_name)")),
+        ]
+        .into_iter()
+        .map(|(table, column, position, ty, expression)| {
+            let mut r = row(&["", table, column, position, "YES", ty]);
+            r.push(Some(if expression.is_some() { "ALWAYS" } else { "NEVER" }.into()));
+            r.push(expression.map(Into::into));
+            r.push(None);
+            r
+        })
+        .collect()
+    }
+    /// Load the generic generated-column schema through the GoogleSQL loader.
+    pub(crate) async fn generated_snapshot() -> Snapshot {
+        load_gsql_snapshot(&Generated(generated_rows()), 0).await.unwrap()
+    }
+    #[tokio::test]
+    async fn generated_columns_read_only_their_expression_columns() {
+        let s = generated_snapshot().await;
+        let reads = |name: &str| {
+            s.dependents
+                .iter()
+                .find(|d| d.kind == DependentKind::GeneratedColumn && d.name == name)
+                .unwrap()
+                .reads
+                .iter()
+                .map(|c| (c.table.as_str(), c.column.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reads(".coupons.code_lower"), [("coupons", "code")]);
+        assert_eq!(reads(".events.kind"), [("events", "payload")]);
+        assert_eq!(
+            reads(".people.full_name"),
+            [("people", "first_name"), ("people", "last_name")]
+        );
     }
     #[test]
     fn every_type_branch() {

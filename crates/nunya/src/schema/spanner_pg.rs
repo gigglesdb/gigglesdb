@@ -212,12 +212,20 @@ where
         if relation.kind == RelationKind::View && relation.view_definition.is_none() {
             return Err(unavailable());
         }
+        let names: Vec<&str> = relation.columns.iter().map(|c| c.name.as_str()).collect();
         for column in &relation.columns {
-            if column.generated.is_some() {
+            if let Some(expression) = &column.generated {
                 dependents.push(DependentObject {
                     kind: DependentKind::GeneratedColumn,
-                    name: format!("{}.{}.{}", relation.schema, relation.name, column.name),
-                    reads: reads(relation),
+                    name: super::generated_name(&relation.schema, &relation.name, &column.name),
+                    reads: super::generated::generated_reads(
+                        &relation.schema,
+                        &relation.name,
+                        &column.name,
+                        expression,
+                        super::generated::Dialect::Postgres,
+                        &names,
+                    ),
                     writes_table: None,
                 });
             }
@@ -329,7 +337,7 @@ pub fn map_spanner_pg_type(spanner_type: &str) -> ColumnType {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn cells<const N: usize>(cells: [Option<&str>; N]) -> CatalogRow {
         cells.map(|cell| cell.map(str::to_owned)).into()
@@ -568,7 +576,7 @@ mod tests {
             DependentObject {
                 kind: DependentKind::GeneratedColumn,
                 name: "public.items.derived".into(),
-                reads: item_columns.clone(),
+                reads: vec![column_ref("public", "items", "id")],
                 writes_table: None,
             },
             DependentObject {
@@ -627,6 +635,66 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.code, NyCode::SchemaStale);
         }
+    }
+
+    /// Load the generic generated-column schema through the spanner-pg loader.
+    pub(crate) async fn generated_snapshot() -> Snapshot {
+        load_snapshot(
+            |sql, _| async move {
+                Ok(match sql {
+                    SCHEMAS => vec![text(["public"])],
+                    TABLES => ["coupons", "events", "people"]
+                        .map(|t| text(["public", t, "BASE TABLE"]))
+                        .into(),
+                    COLUMNS => [
+                        ("coupons", "id", "bigint", None),
+                        ("coupons", "code", "character varying", None),
+                        ("coupons", "code_lower", "character varying", Some("lower(code)")),
+                        ("events", "id", "bigint", None),
+                        ("events", "payload", "jsonb", None),
+                        ("events", "kind", "character varying", Some("(payload ->> 'kind'::text)")),
+                        ("people", "id", "bigint", None),
+                        ("people", "first_name", "character varying", None),
+                        ("people", "last_name", "character varying", None),
+                        (
+                            "people",
+                            "full_name",
+                            "character varying",
+                            Some("((first_name || ' '::text) || last_name)"),
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(table, name, ty, expression)| {
+                        let generated = if expression.is_some() { "ALWAYS" } else { "NEVER" };
+                        column(["public", table, name, ty, "YES", generated], expression, None)
+                    })
+                    .collect(),
+                    _ => vec![],
+                })
+            },
+            &["public".into()],
+            0,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn generated_columns_read_only_their_expression_columns() {
+        let s = generated_snapshot().await;
+        let reads = |name: &str| {
+            s.dependents
+                .iter()
+                .find(|d| d.kind == DependentKind::GeneratedColumn && d.name == name)
+                .unwrap()
+                .reads
+                .iter()
+                .map(|c| c.column.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reads("public.coupons.code_lower"), ["code"]);
+        assert_eq!(reads("public.events.kind"), ["payload"]);
+        assert_eq!(reads("public.people.full_name"), ["first_name", "last_name"]);
     }
 
     #[test]

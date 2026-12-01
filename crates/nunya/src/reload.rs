@@ -302,8 +302,7 @@ impl Hub {
             match store.as_ref() { Some(s) => bindings::load(s.as_ref(), route).map_err(|_| PolicyOpError::Unavailable)?, None => RouteBindings::default() }
         };
         crate::policy::validate::validate_document(&doc, snapshot, &bindings).map_err(|e| PolicyOpError::Invalid(e.into_iter().map(|e| e.message).collect()))?;
-        let policy = crate::policy::effective::served_policy(&doc, snapshot, &bindings);
-        crate::policy::validate::validate_dependents(&policy, snapshot).map_err(|e| PolicyOpError::Invalid(e.into_iter().map(|e| e.message).collect()))?;
+        crate::policy::validate::served_dependents(&doc, snapshot, &bindings).map_err(|e| PolicyOpError::Invalid(e.into_iter().map(|e| e.message).collect()))?;
         Ok(doc)
     }
     fn replay(store: &dyn RevisionStore, route: &RouteId, key: &Option<String>, digest: &str) -> Result<Option<PolicyRevision>, PolicyOpError> {
@@ -887,9 +886,8 @@ impl Hub {
             if !ready { return Err(CompileError::binding("leader route bindings not ready")); }
             let records = route_snapshot.map(bindings::route_bindings).transpose().map_err(CompileError::binding)?.unwrap_or_default();
             let warnings = crate::policy::validate::validate_document(doc, snapshot, &records).map_err(crate::serve::errors)?;
-            let mut policy = crate::policy::effective::served_policy(doc, snapshot, &records);
+            let mut policy = crate::policy::validate::served_dependents(doc, snapshot, &records).map_err(crate::serve::errors)?;
             policy.retired_domains = route_snapshot.map(|r| r.retired.iter().cloned().collect()).unwrap_or_default();
-            crate::policy::validate::validate_dependents(&policy, snapshot).map_err(crate::serve::errors)?;
             for warning in warnings { eprintln!("serve: policy warning: {}", warning.message.replace(['\r', '\n'], " ")); }
             return Ok((Arc::new(policy), None));
         }
@@ -920,11 +918,10 @@ impl Hub {
                 }).or_insert(change);
             }
         }
-        let mut policy = crate::policy::effective::served_policy(doc, snapshot, &bindings);
+        let mut policy = crate::policy::validate::served_dependents(doc, snapshot, &bindings).map_err(crate::serve::errors)?;
         if let Some(store) = store.as_ref() {
             policy.retired_domains = bindings::load_retired(store.as_ref(), route).map_err(CompileError::binding)?;
         }
-        crate::policy::validate::validate_dependents(&policy, snapshot).map_err(crate::serve::errors)?;
         for warning in warnings {
             eprintln!("serve: policy warning: {}", warning.message.replace(['\r', '\n'], " "));
         }
@@ -2631,6 +2628,44 @@ pub(crate) mod tests {
         assert_eq!(plan.outputs[2], OutputRewrite::Pass);
     }
 
+    /// `nunya policy check` and a first serve start accept and refuse the same
+    /// policies, with the same names-only lines.
+    #[test]
+    fn policy_check_and_first_start_agree() {
+        use crate::schema::{DependentKind, DependentObject};
+        let generated = crate::schema::pg::tests::generated_snapshot();
+        let mut trigger = generated.clone();
+        trigger.dependents.push(DependentObject {
+            name: "copy_code".into(),
+            kind: DependentKind::Trigger,
+            reads: vec![ColumnRef { schema: "public".into(), table: "coupons".into(), column: "code".into() }],
+            writes_table: None,
+        });
+        let default = std::str::from_utf8(crate::first_run::DEFAULT_POLICY).unwrap();
+        let shown = format!("{default}[[column]]\ntable='public.coupons'\nname='code_lower'\nshow=true\n");
+        let masked = format!("{default}[[column]]\ntable='public.coupons'\nname='code'\nmasked=true\n");
+        for (text, snapshot, accepted) in [
+            (default, &generated, true),
+            (masked.as_str(), &generated, true),
+            (default, &trigger, false),
+            (shown.as_str(), &generated, false),
+        ] {
+            let files = Files::new();
+            std::fs::write(&files.a, text).unwrap();
+            let hub = Hub::new(&[(id("a"), files.a.clone())], None,
+                crate::policy::ServicePolicySettings { readlog: Some(ReadLogSink::Stdout), ..Default::default() }).unwrap();
+            hub.set_store(binding_store(&files)).unwrap();
+            let served = hub.register(test_route("a", snapshot.clone()));
+            let doc = crate::policy::file::parse_policy_document(text).unwrap();
+            let checked = crate::policy::validate::check_route(&doc, snapshot);
+            assert_eq!(served.is_ok(), accepted, "{text}: {served:?}");
+            assert_eq!(checked.is_ok(), accepted, "{text}: {checked:?}");
+            if let (Err(served), Err(checked)) = (served, checked) {
+                assert_eq!(served, crate::serve::errors(checked));
+            }
+        }
+    }
+
     #[test]
     fn tokenize_compilation_still_refuses_dependents_reading_default_blind_columns() {
         use crate::schema::{DependentKind, DependentObject};
@@ -2645,7 +2680,7 @@ pub(crate) mod tests {
             writes_table: None,
         });
         let error = hub.register(test_route("a", snapshot)).unwrap_err();
-        assert!(error.contains("trigger copy_email reads blind column public.customers.email"));
+        assert!(error.contains("table public.customers: trigger copy_email reads blind column email"));
         assert!(hub.state.lock().unwrap().units[0].routes.is_empty());
     }
 

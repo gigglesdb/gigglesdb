@@ -1,7 +1,9 @@
 //! Database schema snapshots and exact-name resolution.
 use crate::value::ColumnType;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+/// Column references of generated-column expressions.
+pub mod generated;
 /// Pg.
 pub mod pg;
 /// Spanner gsql.
@@ -236,6 +238,71 @@ impl Snapshot {
             .find(|c| c.name == r.column)
     }
 }
+/// Name of the dependent object that records a generated column's reads.
+pub fn generated_name(schema: &str, table: &str, column: &str) -> String {
+    format!("{schema}.{table}.{column}")
+}
+impl Snapshot {
+    /// Columns each generated column reads directly, never including itself.
+    ///
+    /// A generated column without a matching dependent record (an older
+    /// snapshot) reads every other column of its table.
+    pub fn generated_reads(&self) -> BTreeMap<ColumnRef, BTreeSet<ColumnRef>> {
+        let mut out = BTreeMap::new();
+        for relation in &self.relations {
+            for column in relation.columns.iter().filter(|c| c.generated.is_some()) {
+                let me = ColumnRef {
+                    schema: relation.schema.clone(),
+                    table: relation.name.clone(),
+                    column: column.name.clone(),
+                };
+                let name = generated_name(&relation.schema, &relation.name, &column.name);
+                let mut records = self
+                    .dependents
+                    .iter()
+                    .filter(|d| d.kind == DependentKind::GeneratedColumn && d.name == name)
+                    .peekable();
+                let reads: BTreeSet<ColumnRef> = if records.peek().is_some() {
+                    records.flat_map(|d| d.reads.iter().cloned()).collect()
+                } else {
+                    relation
+                        .columns
+                        .iter()
+                        .map(|c| ColumnRef {
+                            schema: relation.schema.clone(),
+                            table: relation.name.clone(),
+                            column: c.name.clone(),
+                        })
+                        .collect()
+                };
+                out.insert(me.clone(), reads.into_iter().filter(|c| *c != me).collect());
+            }
+        }
+        out
+    }
+    /// Columns each generated column reads directly or through other generated
+    /// columns, never including itself.
+    pub fn generated_closure(&self) -> BTreeMap<ColumnRef, BTreeSet<ColumnRef>> {
+        let direct = self.generated_reads();
+        direct
+            .keys()
+            .map(|start| {
+                let mut seen = BTreeSet::new();
+                let mut stack: Vec<&ColumnRef> = direct[start].iter().collect();
+                while let Some(column) = stack.pop() {
+                    // A cycle back to the start or a visited column ends that branch.
+                    if column == start || !seen.insert(column.clone()) {
+                        continue;
+                    }
+                    if let Some(next) = direct.get(column) {
+                        stack.extend(next.iter());
+                    }
+                }
+                (start.clone(), seen)
+            })
+            .collect()
+    }
+}
 /// SHA-256 of canonical table/column names, types and captured identities.
 pub fn catalog_fingerprint(snapshot: &Snapshot) -> String {
     let mut rows: Vec<Vec<u8>> = snapshot.relations.iter().map(|r| {
@@ -343,6 +410,71 @@ mod tests {
         let restored: Snapshot = serde_json::from_value(json).unwrap();
         assert!(restored.column_ids.is_empty());
         assert_eq!(restored, legacy);
+    }
+    fn generated_table(columns: &[(&str, Option<&[&str]>)], records: bool) -> Snapshot {
+        let reference = |column: &str| ColumnRef {
+            schema: "public".into(),
+            table: "items".into(),
+            column: column.into(),
+        };
+        let mut r = relation("public");
+        let mut dependents = vec![];
+        for (name, reads) in columns {
+            r.columns.push(Column {
+                name: (*name).into(),
+                ty: ColumnType::Text,
+                nullable: true,
+                generated: reads.map(|_| "expression".into()),
+                default: None,
+            });
+            if let Some(reads) = reads.filter(|_| records) {
+                dependents.push(DependentObject {
+                    kind: DependentKind::GeneratedColumn,
+                    name: generated_name("public", "items", name),
+                    reads: reads.iter().map(|c| reference(c)).collect(),
+                    writes_table: None,
+                });
+            }
+        }
+        Snapshot::new(vec![r], dependents, vec![], 0)
+    }
+    fn names(set: &BTreeSet<ColumnRef>) -> Vec<&str> {
+        set.iter().map(|c| c.column.as_str()).collect()
+    }
+    #[test]
+    fn generated_reads_close_transitively_and_stop_at_cycles() {
+        let s = generated_table(
+            &[
+                ("secret", None),
+                ("other", None),
+                ("lower", Some(&["secret", "lower"])),
+                ("upper", Some(&["lower"])),
+                ("a", Some(&["b", "other"])),
+                ("b", Some(&["a"])),
+            ],
+            true,
+        );
+        let direct = s.generated_reads();
+        assert_eq!(names(&direct[&ColumnRef { schema: "public".into(), table: "items".into(), column: "lower".into() }]), ["secret"]);
+        let closure = s.generated_closure();
+        let get = |c: &str| {
+            names(&closure[&ColumnRef { schema: "public".into(), table: "items".into(), column: c.into() }])
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(get("lower"), ["secret"]);
+        assert_eq!(get("upper"), ["lower", "secret"]);
+        assert_eq!(get("a"), ["b", "other"]);
+        assert_eq!(get("b"), ["a", "other"]);
+        assert_eq!(closure.len(), 4);
+    }
+    #[test]
+    fn generated_column_without_record_reads_every_other_column() {
+        let s = generated_table(&[("secret", None), ("other", None), ("lower", Some(&[]))], false);
+        let direct = s.generated_reads();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(names(direct.values().next().unwrap()), ["other", "secret"]);
     }
     #[test]
     fn user_routines_are_canonical() {

@@ -25,7 +25,58 @@ const DATABASE: &str = "projects/p/instances/i/databases/d";
 const MINIMAL_CONFIG: &str =
     "[spanner_native]\nroute_id = \"data\"\ndatabase = \"projects/p/instances/i/databases/d\"\n";
 
-struct Catalog;
+/// An in-process catalog: empty, or a generic schema with generated columns.
+#[derive(Clone, Copy)]
+enum Catalog {
+    Empty,
+    /// `coupons.code_lower = LOWER(code)`, `events.kind = JSON_VALUE(payload, '$.kind')`
+    /// and `people.full_name = CONCAT(first_name, ' ', last_name)`.
+    Generated,
+    /// The generated schema plus a change stream that copies `coupons`.
+    GeneratedWithStream,
+}
+
+impl Catalog {
+    fn rows(self, sql: &str) -> Vec<Vec<Option<&'static str>>> {
+        if matches!(self, Self::Empty) {
+            return vec![];
+        }
+        let columns: [(&str, &str, &str, &str, Option<&str>); 10] = [
+            ("coupons", "id", "1", "INT64", None),
+            ("coupons", "code", "2", "STRING(MAX)", None),
+            ("coupons", "code_lower", "3", "STRING(MAX)", Some("LOWER(code)")),
+            ("events", "id", "1", "INT64", None),
+            ("events", "payload", "2", "JSON", None),
+            ("events", "kind", "3", "STRING(MAX)", Some("JSON_VALUE(payload, '$.kind')")),
+            ("people", "id", "1", "INT64", None),
+            ("people", "first_name", "2", "STRING(MAX)", None),
+            ("people", "last_name", "3", "STRING(MAX)", None),
+            ("people", "full_name", "4", "STRING(MAX)", Some("CONCAT(first_name, ' ', last_name)")),
+        ];
+        if sql.contains("INFORMATION_SCHEMA.TABLES") {
+            ["coupons", "events", "people"]
+                .map(|t| vec![Some(""), Some(t), Some("BASE TABLE")])
+                .into()
+        } else if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+            columns
+                .iter()
+                .map(|(table, column, position, ty, expression)| {
+                    let generated = if expression.is_some() { "ALWAYS" } else { "NEVER" };
+                    vec![Some(""), Some(*table), Some(*column), Some(*position), Some("YES"),
+                        Some(*ty), Some(generated), *expression, None]
+                })
+                .collect()
+        } else if sql.contains("INDEX_COLUMNS") {
+            ["coupons", "events", "people"]
+                .map(|t| vec![Some(""), Some(t), Some("id"), Some("1")])
+                .into()
+        } else if sql.contains("CHANGE_STREAM_TABLES") && matches!(self, Self::GeneratedWithStream) {
+            vec![vec![Some("copies"), Some(""), Some("coupons")]]
+        } else {
+            vec![]
+        }
+    }
+}
 
 #[tonic::async_trait]
 impl SpannerService for Catalog {
@@ -45,9 +96,24 @@ impl SpannerService for Catalog {
 
     async fn execute_sql(
         &self,
-        _request: Request<ExecuteSqlRequest>,
+        request: Request<ExecuteSqlRequest>,
     ) -> Result<Response<ResultSet>, Status> {
-        Ok(Response::new(ResultSet::default()))
+        let rows = self
+            .rows(&request.into_inner().sql)
+            .into_iter()
+            .map(|row| prost_types::ListValue {
+                values: row
+                    .into_iter()
+                    .map(|cell| prost_types::Value {
+                        kind: Some(match cell {
+                            Some(text) => prost_types::value::Kind::StringValue(text.into()),
+                            None => prost_types::value::Kind::NullValue(0),
+                        }),
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(Response::new(ResultSet { rows, ..Default::default() }))
     }
 
     async fn delete_session(
@@ -62,6 +128,10 @@ struct CatalogServer(tokio::task::JoinHandle<()>);
 
 impl CatalogServer {
     async fn start() -> ServeResult<(Self, String)> {
+        Self::serve(Catalog::Empty).await
+    }
+
+    async fn serve(catalog: Catalog) -> ServeResult<(Self, String)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let incoming = futures::stream::unfold(listener, |listener| async move {
@@ -70,7 +140,7 @@ impl CatalogServer {
         });
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(SpannerServer::new(Catalog))
+                .add_service(SpannerServer::new(catalog))
                 .serve_with_incoming(incoming)
                 .await
                 .unwrap();
@@ -504,15 +574,20 @@ async fn configured_admin_and_explicit_key_skip_local_credentials() -> ServeResu
     Ok(())
 }
 
-#[test]
-fn policy_check_validates_default_without_writing() -> ServeResult<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_check_validates_default_without_writing() -> ServeResult<()> {
+    let (_catalog, endpoint) = CatalogServer::start().await?;
+    let host = endpoint.strip_prefix("http://").unwrap().to_owned();
     let dir = TestDir::new()?;
     let config = dir.0.join("nunya.toml");
     fs::write(&config, MINIMAL_CONFIG)?;
     let before = listing(&dir.0)?;
-    let output = nunya(&config, &["policy", "check"])
-        .env("SPANNER_EMULATOR_HOST", "invalid")
-        .output()?;
+    let with_catalog = |config: &Path, command: &[&str]| {
+        let mut command = nunya(config, command);
+        command.env("SPANNER_EMULATOR_HOST", &host);
+        command
+    };
+    let output = with_catalog(&config, &["policy", "check"]).output()?;
     assert!(
         output.status.success(),
         "{}",
@@ -521,11 +596,18 @@ fn policy_check_validates_default_without_writing() -> ServeResult<()> {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "policy OK");
     assert_eq!(listing(&dir.0)?, before);
 
+    // The built-in default policy is checked against the catalog like any other.
+    let output = nunya(&config, &["policy", "check"])
+        .env("SPANNER_EMULATOR_HOST", "invalid")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("SPANNER_EMULATOR_HOST must be host:port"));
+
     fs::write(
         &config,
         format!("[readlog]\nsink='file'\npath='audit.log'\n{MINIMAL_CONFIG}"),
     )?;
-    let output = nunya(&config, &["policy", "check"]).output()?;
+    let output = with_catalog(&config, &["policy", "check"]).output()?;
     assert!(
         output.status.success(),
         "{}",
@@ -541,6 +623,48 @@ fn policy_check_validates_default_without_writing() -> ServeResult<()> {
         "policy file unavailable: {}", policy.display()
     )));
     assert_eq!(listing(&dir.0)?, before);
+    Ok(())
+}
+
+/// Generated columns start cleanly under the zero-step default policy, and
+/// `policy check` refuses exactly what serve refuses: a change stream that
+/// copies tokenized columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_check_and_serve_agree_on_generated_columns() -> ServeResult<()> {
+    for (catalog, accepted) in [(Catalog::Generated, true), (Catalog::GeneratedWithStream, false)] {
+        let (_catalog, endpoint) = CatalogServer::serve(catalog).await?;
+        let dir = TestDir::new()?;
+        let config = dir.0.join("nunya.toml");
+        let ports = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (management, admin, native) =
+            (ports[0].local_addr()?, ports[1].local_addr()?, ports[2].local_addr()?);
+        fs::write(
+            &config,
+            format!(
+                "admin_listen = '{admin}'\n[management]\nlisten = '{management}'\n{MINIMAL_CONFIG}listen = '{native}'\nemulator_endpoint = '{endpoint}'\n"
+            ),
+        )?;
+        drop(ports);
+        let check = nunya(&config, &["policy", "check"]).output()?;
+        let stderr = String::from_utf8_lossy(&check.stderr).into_owned();
+        assert_eq!(check.status.success(), accepted, "{stderr}");
+        if !accepted {
+            assert!(stderr.contains(
+                "table .coupons: rule change_stream:copies reads blind column code; Nunya cannot see what it copies: show code or remove the rule"
+            ), "{stderr}");
+            assert!(stderr.lines().all(|line| line.len() < 200), "{stderr}");
+        }
+        let mut server = Server::start(&config)?;
+        match ready(&mut server, native).await {
+            Ok(()) => assert!(accepted),
+            Err(error) => {
+                assert!(!accepted, "{error}");
+                assert!(error.to_string().contains("change_stream:copies reads blind column code"), "{error}");
+            }
+        }
+    }
     Ok(())
 }
 

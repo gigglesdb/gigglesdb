@@ -1149,6 +1149,85 @@ pub fn refresh(
 ) -> Result<RouteBindings, BindingError> {
     refresh_membership(store, route, doc, snapshot).map(|(bindings, _)| bindings)
 }
+/// Bindings a first `refresh` against an empty store would persist, computed in
+/// memory for validation only. Allocated domains get placeholder names.
+pub fn project_fresh(doc: &PolicyDocument, snapshot: &Snapshot) -> RouteBindings {
+    let mut out = RouteBindings::default();
+    let mut count = 0usize;
+    let mut fresh = || {
+        count += 1;
+        DomainName(format!("projected-{count}"))
+    };
+    let mut groups: BTreeMap<usize, DomainName> = BTreeMap::new();
+    // A fresh store holds no generated domain names to retain for links.
+    let changes = reconcile_with_names(&out, doc, snapshot, Some(&BTreeSet::new()));
+    for change in changes {
+        match change {
+            BindingChange::Create {
+                identity,
+                column,
+                family,
+                want_domain,
+                show_rule,
+                status,
+            } => {
+                let domain = want_domain.then(&mut fresh);
+                out.0.insert(
+                    identity.clone(),
+                    BindingRecord {
+                        identity,
+                        column,
+                        family,
+                        domain,
+                        linked: false,
+                        show_rule,
+                        status,
+                        created_unix_ms: 0,
+                    },
+                );
+            }
+            BindingChange::AddDomain { identity } => {
+                if let Some(record) = out.0.get_mut(&identity)
+                    && record.domain.is_none()
+                {
+                    record.domain = Some(fresh());
+                }
+            }
+            BindingChange::Update {
+                identity,
+                column,
+                family,
+                show_rule,
+                status,
+            } => {
+                if let Some(record) = out.0.get_mut(&identity) {
+                    record.column = column;
+                    record.family = family;
+                    record.show_rule = show_rule;
+                    record.status = status;
+                }
+            }
+            BindingChange::SetDomain {
+                identity,
+                target,
+                linked,
+            } => {
+                let domain = match target {
+                    DomainTarget::Named(name) => name,
+                    DomainTarget::FreshPrivate => fresh(),
+                    DomainTarget::Generated { group } => {
+                        groups.entry(group).or_insert_with(&mut fresh).clone()
+                    }
+                };
+                if let Some(record) = out.0.get_mut(&identity) {
+                    record.domain = Some(domain);
+                    record.linked = linked;
+                }
+            }
+        }
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {

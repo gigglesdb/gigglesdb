@@ -31,6 +31,7 @@ fn origin(o: Origin) -> &'static str {
         Origin::JsonNoPaths => "json_no_paths",
         Origin::JsonPaths => "json_paths",
         Origin::JsonPathsUnsupportedType => "json_paths_unsupported_type",
+        Origin::Generated => "generated",
     }
 }
 /// Project every captured column without placeholders or values.

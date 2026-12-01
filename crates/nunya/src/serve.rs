@@ -471,12 +471,13 @@ fn reload_decision(
     crate::policy::validate::validate(&policy, snapshot)?;
     Ok(policy)
 }
+/// One line per error; names in an error never break its line.
 pub(crate) fn errors(errors: Vec<PolicyError>) -> String {
     errors
         .into_iter()
         .map(|e| e.to_string().replace(['\r', '\n'], " "))
         .collect::<Vec<_>>()
-        .join("; ")
+        .join("\n")
 }
 #[cfg(unix)]
 async fn terminate() {

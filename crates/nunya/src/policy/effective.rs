@@ -57,6 +57,110 @@ pub enum Origin {
     JsonPaths,
     /// Path rules on a non-JSON type withhold the whole column.
     JsonPathsUnsupportedType,
+    /// An unlisted generated column took the stricter treatment of a column it reads.
+    Generated,
+}
+
+/// How strictly a policy protects a column's values, weakest first.
+///
+/// A generated column copies the columns it reads, so one without its own rule
+/// is never treated more weakly than the strictest column it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Strictness {
+    /// Plaintext.
+    Show,
+    /// Tokenized.
+    Blind,
+    /// Withheld.
+    Masked,
+}
+impl Strictness {
+    /// Lower-case policy word for this class.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Show => "shown",
+            Self::Blind => "blind",
+            Self::Masked => "masked",
+        }
+    }
+}
+fn treatment_class(treatment: &Treatment) -> Strictness {
+    match treatment {
+        Treatment::Show => Strictness::Show,
+        Treatment::Blind { .. } => Strictness::Blind,
+        Treatment::Masked { .. } => Strictness::Masked,
+    }
+}
+/// Class an unlisted column gets from the route default.
+pub fn default_class(doc: &PolicyDocument) -> Strictness {
+    match doc.route_default {
+        RouteDefault::Tokenize => Strictness::Blind,
+        RouteDefault::Show => Strictness::Show,
+    }
+}
+/// Class declared for a column by its own rules (a column rule, a link, JSON
+/// path rules, or a Show rule that followed its identity across a rename).
+pub fn declared_class(
+    doc: &PolicyDocument,
+    snapshot: &Snapshot,
+    bindings: &RouteBindings,
+    column: &ColumnRef,
+) -> Option<Strictness> {
+    let mut class = doc.policy.columns.get(column).map(treatment_class);
+    if class.is_none()
+        && doc.route_default == RouteDefault::Tokenize
+        && snapshot
+            .column_id(column)
+            .and_then(|id| bindings.get(id))
+            .and_then(|record| record.show_rule.as_ref())
+            .is_some_and(|old| matches!(doc.policy.columns.get(old), Some(Treatment::Show)))
+    {
+        class = Some(Strictness::Show);
+    }
+    if doc.links.iter().any(|link| link.fields.contains(column)) {
+        class = class.max(Some(Strictness::Blind));
+    }
+    for rule in doc.json_paths.iter().filter(|rule| rule.column == *column) {
+        // Path rules protect parts of the value; the strictest part counts.
+        let part = match rule.treatment {
+            super::JsonPathTreatment::Show { .. } => Strictness::Show,
+            super::JsonPathTreatment::Blind { .. } => Strictness::Blind,
+            super::JsonPathTreatment::Masked => Strictness::Masked,
+        };
+        class = Some(class.unwrap_or_else(|| default_class(doc)).max(part));
+    }
+    class
+}
+/// Class of a column: its own rules, else the route default.
+pub fn column_class(
+    doc: &PolicyDocument,
+    snapshot: &Snapshot,
+    bindings: &RouteBindings,
+    column: &ColumnRef,
+) -> Strictness {
+    declared_class(doc, snapshot, bindings, column).unwrap_or_else(|| default_class(doc))
+}
+/// For each generated column, the strictest class among the columns it reads
+/// directly or through other generated columns, and the first such column.
+pub fn generated_sources(
+    doc: &PolicyDocument,
+    snapshot: &Snapshot,
+    bindings: &RouteBindings,
+) -> BTreeMap<ColumnRef, (Strictness, ColumnRef)> {
+    snapshot
+        .generated_closure()
+        .into_iter()
+        .filter_map(|(generated, reads)| {
+            let mut strictest: Option<(Strictness, ColumnRef)> = None;
+            for read in reads {
+                let class = column_class(doc, snapshot, bindings, &read);
+                if strictest.as_ref().is_none_or(|(best, _)| class > *best) {
+                    strictest = Some((class, read));
+                }
+            }
+            strictest.map(|source| (generated, source))
+        })
+        .collect()
 }
 
 /// Failure to compile a column treatment.
@@ -84,7 +188,8 @@ pub fn effective(
     let captured = snapshot
         .column(column)
         .ok_or(EffectiveError::UnknownColumn)?;
-    Ok(compile(doc, snapshot, bindings, column, &captured.ty))
+    let sources = generated_sources(doc, snapshot, bindings);
+    Ok(compile(doc, snapshot, bindings, &sources, column, &captured.ty))
 }
 
 /// Compile exactly one treatment for every fully qualified snapshot column.
@@ -93,6 +198,7 @@ pub fn effective_all(
     snapshot: &Snapshot,
     bindings: &RouteBindings,
 ) -> BTreeMap<ColumnRef, (Effective, Origin)> {
+    let sources = generated_sources(doc, snapshot, bindings);
     snapshot
         .relations
         .iter()
@@ -103,7 +209,7 @@ pub fn effective_all(
                     table: relation.name.clone(),
                     column: column.name.clone(),
                 };
-                let treatment = compile(doc, snapshot, bindings, &reference, &column.ty);
+                let treatment = compile(doc, snapshot, bindings, &sources, &reference, &column.ty);
                 (reference, treatment)
             })
         })
@@ -214,6 +320,49 @@ fn withheld(origin: Origin) -> (Effective, Origin) {
 }
 
 fn compile(
+    doc: &PolicyDocument,
+    snapshot: &Snapshot,
+    bindings: &RouteBindings,
+    sources: &BTreeMap<ColumnRef, (Strictness, ColumnRef)>,
+    column: &ColumnRef,
+    ty: &ColumnType,
+) -> (Effective, Origin) {
+    let base = compile_declared(doc, snapshot, bindings, column, ty);
+    let Some((class, _)) = sources.get(column) else {
+        return base;
+    };
+    // A generated column with its own rule keeps it; validation refuses the
+    // rule when it is weaker than a column the expression reads.
+    if declared_class(doc, snapshot, bindings, column).is_some() {
+        return base;
+    }
+    match (class, &base.0) {
+        (Strictness::Show, _) | (_, Effective::Masked { .. }) => base,
+        (Strictness::Masked, _) => withheld(Origin::Generated),
+        (Strictness::Blind, Effective::Show) => {
+            // Tokenize as an unlisted column would be under the tokenize default:
+            // in its own private domain, never in the source column's domain.
+            match snapshot
+                .column_id(column)
+                .and_then(|id| bindings.get(id))
+                .filter(|r| r.status == BindingStatus::Active && !r.linked)
+                .filter(|r| TypeFamily::of(ty).is_some() && r.family == TypeFamily::of(ty))
+                .and_then(|r| r.domain.as_ref())
+            {
+                Some(domain) => (
+                    Effective::BlindPrivate {
+                        domain: domain.clone(),
+                    },
+                    Origin::Generated,
+                ),
+                None => withheld(Origin::Generated),
+            }
+        }
+        (Strictness::Blind, _) => base,
+    }
+}
+
+fn compile_declared(
     doc: &PolicyDocument,
     snapshot: &Snapshot,
     bindings: &RouteBindings,
