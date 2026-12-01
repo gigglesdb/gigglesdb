@@ -460,6 +460,10 @@ impl Session {
             {
                 return Err(failure(NyCode::SchemaStale));
             }
+            if snapshot.spanner_pg && !mode.permits_write()
+                && crate::dialect::spanner_hints::Hints::pg(sql)?.requires_write() {
+                return Err(failure(NyCode::StatementNotAllowed));
+            }
             let lowered = self.ctx.lowering.lower(sql, &snapshot, &policy, &[]);
             // Transaction end releases no data, so an over-quota principal can still end cleanly.
             if !lowered.as_ref().is_ok_and(|s| !s.is_empty() && s.iter().all(|s| ends_transaction(&s.kind))) {
@@ -2175,6 +2179,49 @@ pub(crate) mod tests {
         assert!(out.upstream.is_empty());
         let out = session.frontend(Frontend::Query("SELECT value FROM items".into()));
         assert!(matches!(out.upstream.as_slice(), [Frontend::Query(_)]));
+    }
+    #[test]
+    fn spanner_pg_lock_hints_need_write_admission_for_query_and_execute() {
+        let f = Fixture::new();
+        let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+        snapshot.spanner_pg = true;
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+        let (id, principal) = acquire_login_with_mode(&f, "postgres", Mode::ReadOnly);
+        let mut session = f.for_access(id, principal);
+        let sql = "/*@ LOCK_SCANNED_RANGES=EXCLUSIVE */ SELECT value FROM items";
+        let out = session.frontend(Frontend::Query(sql.into()));
+        assert_eq!(code(&out), "NY006");
+        assert!(out.upstream.is_empty());
+        let mut session = f.for_access(id, principal);
+        prepare_admission_portal(&mut session, sql);
+        let out = session.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+        assert_eq!(code(&out), "NY006");
+        assert!(out.upstream.is_empty());
+    }
+    #[test]
+    fn spanner_pg_execute_rechecks_index_keys_without_a_fingerprint_change() {
+        let f = Fixture::new();
+        let mut snapshot = (**f.ctx.snapshot.read().unwrap()).clone();
+        snapshot.spanner_pg = true;
+        snapshot.spanner_indexes = vec![crate::schema::SpannerIndex { schema: "public".into(), table: "items".into(), name: "by_value".into(), index_type: "INDEX".into(), key_columns: vec!["value".into()], null_filtered: false }];
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot.clone());
+        snapshot.relations[0].columns.push(Column { name: "id".into(), ty: ColumnType::Text, nullable: true, generated: None, default: None });
+        snapshot.spanner_indexes[0].name = "by_id".into();
+        snapshot.spanner_indexes[0].key_columns = vec!["id".into()];
+        let mut policy = (**f.ctx.policy.read().unwrap()).clone();
+        policy.columns.insert(ColumnRef { schema: "public".into(), table: "items".into(), column: "id".into() }, Treatment::Show);
+        *f.ctx.policy.write().unwrap() = Arc::new(policy);
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot.clone());
+        let mut session = f.session();
+        let sql = "SELECT id FROM items /*@ FORCE_INDEX=by_id */";
+        prepare_admission_portal(&mut session,sql);
+        let fingerprint = snapshot.fingerprint;
+        snapshot.spanner_indexes[0].key_columns = vec!["value".into()];
+        assert_eq!(snapshot.fingerprint,fingerprint);
+        *f.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+        let out = session.frontend(Frontend::Execute { portal: "p".into(), max_rows: 0 });
+        assert_eq!(code(&out),"NY004");
+        assert!(out.upstream.is_empty());
     }
     #[test]
     fn admission_read_only_execute_write_refused() {

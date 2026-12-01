@@ -201,6 +201,9 @@ impl State<'_> {
                     )
                     .ok_or_else(refuse)?
                     .clone();
+                if self.view_depth == 0 && self.snapshot.spanner_pg {
+                    self.hints.pg_table(&self.sql, r.location, &relation, self.snapshot, self.policy)?;
+                }
                 let outputs = match relation.kind {
                     RelationKind::Table => relation
                         .columns
@@ -278,6 +281,9 @@ impl State<'_> {
                 bind(outputs, String::new(), String::new(), r.alias.as_ref())
             }
             NodeEnum::JoinExpr(j) => {
+                if self.view_depth == 0 && let Some(NodeEnum::RangeVar(r)) = j.rarg.as_deref().and_then(|n| n.node.as_ref()) {
+                    self.hints.join(&self.sql, usize::try_from(r.location).map_err(|_| refuse())?);
+                }
                 if j.join_using_alias.is_some() || j.alias.is_some() {
                     return Err(refuse());
                 }

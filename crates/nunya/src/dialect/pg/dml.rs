@@ -59,9 +59,12 @@ impl State<'_> {
         // Qualifying the physical relation prevents a CTE from shadowing the write target.
         let mut r = r.clone();
         r.schemaname = schema;
-        self.bind_from_item(&p::Node {
-            node: Some(NodeEnum::RangeVar(r)),
-        })
+        // Only SELECT FROM bindings may consume table hints. Leave a target
+        // hint unconsumed so the final hint check refuses it.
+        let hints = std::mem::take(&mut self.hints);
+        let result = self.bind_from_item(&p::Node { node: Some(NodeEnum::RangeVar(r)) });
+        self.hints = hints;
+        result
     }
     fn target_column(target: &scope::Scope, name: &str) -> Result<scope::Output> {
         target

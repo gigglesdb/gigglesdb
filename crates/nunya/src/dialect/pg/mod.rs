@@ -193,6 +193,7 @@ fn session_setting(s: &p::VariableSetStmt) -> StatementKind {
 }
 
 struct State<'a> {
+    hints: crate::dialect::spanner_hints::Hints,
     sql: String,
     snapshot: &'a Snapshot,
     policy: &'a Policy,
@@ -260,7 +261,9 @@ impl Lowering for PgLowering {
         policy: &Policy,
         _param_types: &[Option<ColumnType>],
     ) -> Result<Vec<ResolvedStatement>> {
+        let hints = if snapshot.spanner_pg { crate::dialect::spanner_hints::Hints::pg(sql)? } else { Default::default() };
         let parsed = pg_query::parse(sql, 0).map_err(|_| refuse())?;
+        if !hints.is_empty() && parsed.protobuf.stmts.len() != 1 { return Err(refuse()); }
         let mut statements = Vec::new();
         for raw in parsed.protobuf.stmts {
             let start = usize::try_from(raw.stmt_location).map_err(|_| refuse())?;
@@ -275,6 +278,7 @@ impl Lowering for PgLowering {
                 return Err(refuse());
             }
             let mut state = State {
+                hints: hints.clone(),
                 sql: sql.into(),
                 snapshot,
                 policy,
@@ -363,6 +367,9 @@ impl Lowering for PgLowering {
                 },
                 _ => state.statement.kind = StatementKind::Refused(NyCode::StatementNotAllowed),
             }
+            if !state.hints.is_empty() && !matches!(state.statement.kind, StatementKind::Select | StatementKind::Insert | StatementKind::Update | StatementKind::Delete) { return Err(refuse()); }
+            state.hints.finish(&state.replacements)?;
+            if state.statement.canonical_sql.is_some() && !state.hints.is_empty() { return Err(refuse()); }
             if !state.extracts.is_empty() || !state.replacements.is_empty() {
                 if state.statement.kind != StatementKind::Select { return Err(json_extract::refusal()); }
                 state.statement.kind = StatementKind::JsonSelect { outputs: state.extracts, inputs: state.replacements };

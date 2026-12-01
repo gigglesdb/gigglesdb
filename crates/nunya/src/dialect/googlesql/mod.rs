@@ -44,6 +44,7 @@ struct Bound {
 type Scope = Vec<Bound>;
 struct State<'a> {
     sql: &'a str,
+    hints: crate::dialect::spanner_hints::Hints,
     json_outputs: Vec<(usize, OutputRewrite)>,
     json_inputs: Vec<InputRewrite>,
     snapshot: &'a Snapshot,
@@ -154,7 +155,9 @@ pub fn lower_gsql(
     snapshot: &Snapshot,
     policy: &Policy,
 ) -> Result<(ResolvedStatement, Vec<String>)> {
-    let (analysis_sql, sequence_calls) = normalize_sequences(sql)?;
+    let (hints, blanked_sql) = crate::dialect::spanner_hints::Hints::gsql(sql)?;
+    // Both analysis passes retain byte offsets and line/column locations in sql.
+    let (analysis_sql, sequence_calls) = normalize_sequences(&blanked_sql)?;
     let (parsed, then_return) = match Parser::parse_sql(&BigQueryDialect {}, &analysis_sql) {
         Ok(parsed) => (parsed, false),
         Err(_) => {
@@ -213,7 +216,7 @@ pub fn lower_gsql(
     if parsed.len() != 1 || has_returning(&parsed[0]) != then_return {
         return Err(refuse());
     }
-    let tokens = Tokenizer::new(&BigQueryDialect {}, sql)
+    let tokens = Tokenizer::new(&BigQueryDialect {}, &analysis_sql)
         .tokenize()
         .map_err(|_| refuse())?;
     let mut names = vec![];
@@ -234,7 +237,7 @@ pub fn lower_gsql(
         }
     }
     let mut s = State {
-        sql, json_outputs: vec![], json_inputs: vec![],
+        sql, hints, json_outputs: vec![], json_inputs: vec![],
         snapshot,
         policy,
         stmt: ResolvedStatement {
@@ -262,6 +265,7 @@ pub fn lower_gsql(
         sequence_calls,
     };
     s.statement(&parsed[0])?;
+    s.hints.finish(&s.json_inputs)?;
     if !s.json_outputs.is_empty() || !s.json_inputs.is_empty() {
         if s.stmt.kind != StatementKind::Select { return Err(refuse()); }
         s.stmt.kind = StatementKind::JsonSelect { outputs: s.json_outputs, inputs: s.json_inputs };

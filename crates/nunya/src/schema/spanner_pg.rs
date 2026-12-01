@@ -22,6 +22,7 @@ const STREAM_COLUMNS: &str = "SELECT change_stream_name,table_schema,table_name 
 // Constraint views are read unfiltered so foreign keys into other schemas keep
 // their referenced columns; rows for uncaptured relations are skipped.
 const UNIQUE_INDEXES: &str = "SELECT ic.table_schema,ic.table_name,ic.index_name,ic.column_name,CAST(ic.ordinal_position AS text),i.is_null_filtered FROM information_schema.index_columns ic JOIN information_schema.indexes i ON i.table_schema=ic.table_schema AND i.table_name=ic.table_name AND i.index_name=ic.index_name WHERE i.is_unique='YES' AND i.index_type<>'PRIMARY_KEY' AND ic.ordinal_position IS NOT NULL AND ic.table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
+const INDEXES: &str = "SELECT i.table_schema,i.table_name,i.index_name,i.index_type,i.is_null_filtered,ic.column_name,CAST(ic.ordinal_position AS text) FROM information_schema.indexes i LEFT JOIN information_schema.index_columns ic ON i.table_schema=ic.table_schema AND i.table_name=ic.table_name AND i.index_name=ic.index_name AND ic.ordinal_position IS NOT NULL WHERE i.index_type<>'PRIMARY_KEY' AND i.table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
 const CONSTRAINTS: &str = "SELECT tc.table_schema,tc.table_name,tc.constraint_schema,tc.constraint_name,tc.constraint_type,cc.check_clause FROM information_schema.table_constraints tc LEFT JOIN information_schema.check_constraints cc ON cc.constraint_schema=tc.constraint_schema AND cc.constraint_name=tc.constraint_name WHERE tc.table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
 const KEY_COLUMNS: &str = "SELECT constraint_schema,constraint_name,table_schema,table_name,column_name,CAST(ordinal_position AS text) FROM information_schema.key_column_usage WHERE table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
 const USAGE: &str = "SELECT constraint_schema,constraint_name,table_schema,table_name,column_name FROM information_schema.constraint_column_usage WHERE table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
@@ -303,12 +304,14 @@ where
             }
         }
     }
-    Ok(
-        Snapshot::new(relations, dependents, search_path.to_vec(), now_unix_ms)
+    let indexes = super::spanner_gsql::index_rows(&query(INDEXES, false).await?, &relations)?;
+    let mut snapshot = Snapshot::new(relations, dependents, search_path.to_vec(), now_unix_ms)
             .with_column_ids(column_ids)
             .with_constraints(constraints)
-            .with_captured_schemas(captured_schemas),
-    )
+            .with_captured_schemas(captured_schemas);
+    snapshot.spanner_indexes = indexes;
+    snapshot.spanner_pg = true;
+    Ok(snapshot)
 }
 
 /// Map Spanner PostgreSQL type names while preserving unsupported types.
@@ -397,7 +400,7 @@ pub(crate) mod tests {
                             None,
                         ),
                     ]),
-                    VIEWS | PRIMARY_KEY | STREAM_CATALOGS | UNIQUE_INDEXES | CONSTRAINTS
+                    INDEXES | VIEWS | PRIMARY_KEY | STREAM_CATALOGS | UNIQUE_INDEXES | CONSTRAINTS
                     | KEY_COLUMNS | USAGE => Ok(vec![]),
                     _ => panic!("unexpected catalog query"),
                 }
@@ -488,7 +491,7 @@ pub(crate) mod tests {
                     STREAMS => vec![text(["audit", "false"])],
                     STREAM_TABLES => vec![text(["audit", "public", "items"])],
                     STREAM_COLUMNS => vec![text(["audit", "public", "items"])],
-                    UNIQUE_INDEXES | CONSTRAINTS | KEY_COLUMNS | USAGE => vec![],
+                    INDEXES | UNIQUE_INDEXES | CONSTRAINTS | KEY_COLUMNS | USAGE => vec![],
                     _ => panic!("unexpected catalog query"),
                 })
             },
@@ -513,6 +516,7 @@ pub(crate) mod tests {
                 (STREAMS, false),
                 (STREAM_TABLES, false),
                 (STREAM_COLUMNS, false),
+                (INDEXES, false),
             ]
         );
 
@@ -640,13 +644,14 @@ pub(crate) mod tests {
             nulls_equal: nullable,
             paired: false,
         };
-        let expected = Snapshot::new(expected_relations, expected_dependents, search_path, 123)
+        let mut expected = Snapshot::new(expected_relations, expected_dependents, search_path, 123)
             .with_column_ids(expected_ids)
             .with_constraints(vec![
                 primary_key("archive", &["id"], true),
                 primary_key("public", &["derived", "id"], false),
             ])
             .with_captured_schemas(vec!["archive".into(), "public".into()]);
+        expected.spanner_pg = true;
         assert_eq!(snapshot.fingerprint, expected.fingerprint);
         assert_eq!(snapshot, expected);
     }
@@ -692,6 +697,7 @@ pub(crate) mod tests {
                         .map(|(t, c)| column(["public", t, c, "bigint", "NO", "NEVER"], None, None))
                         .into(),
                     PRIMARY_KEY => vec![text(["public", "api_keys", "id"])],
+                    INDEXES => vec![],
                     UNIQUE_INDEXES => vec![
                         text(["public", "api_keys", "by_secret", "secret", "1", "NO"]),
                         text(["public", "api_keys", "by_secret_filtered", "secret", "1", "YES"]),
@@ -723,7 +729,7 @@ pub(crate) mod tests {
             ("grants", ConstraintKind::FkReferencing, "fk_key", "key_id".to_owned(), 1, false),
             ("grants", ConstraintKind::Check, "ck_key", "key_id".to_owned(), 0, false),
         ]);
-        for sql in [UNIQUE_INDEXES, CONSTRAINTS, KEY_COLUMNS, USAGE] {
+        for sql in [INDEXES, UNIQUE_INDEXES, CONSTRAINTS, KEY_COLUMNS, USAGE] {
             assert_eq!(
                 load_snapshot(catalog(Some(sql)), &[], 0).await.unwrap_err().code,
                 NyCode::SchemaStale

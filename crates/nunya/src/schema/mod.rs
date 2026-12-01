@@ -221,9 +221,31 @@ impl ConstraintCoverage {
             && self.columns.contains(&column.column)
     }
 }
+/// Secondary-index access paths used only to validate Spanner SQL hints.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct SpannerIndex {
+    /// Owning schema.
+    pub schema: String,
+    /// Base table.
+    pub table: String,
+    /// Stored index name.
+    pub name: String,
+    /// INDEX, SEARCH, or another catalog index kind.
+    pub index_type: String,
+    /// Key columns in ordinal order, excluding STORING columns.
+    pub key_columns: Vec<String>,
+    /// Whether NULL keys are excluded.
+    pub null_filtered: bool,
+}
 /// Snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
+    /// Hint-validation metadata; excluded from legacy schema fingerprints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spanner_indexes: Vec<SpannerIndex>,
+    /// Enables Spanner-specific comment validation on the PostgreSQL wire route.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spanner_pg: bool,
     /// Relations.
     pub relations: Vec<Relation>,
     /// Captured column identities; an empty map means identity is unknown.
@@ -257,6 +279,8 @@ impl Snapshot {
         taken_at_unix_ms: u64,
     ) -> Self {
         Self {
+            spanner_indexes: vec![],
+            spanner_pg: false,
             relations,
             column_ids: BTreeMap::new(),
             dependents,
@@ -467,6 +491,23 @@ mod tests {
             view_definition: None,
             primary_key: vec![],
         }
+    }
+    #[test]
+    fn hint_catalog_preserves_legacy_snapshots_and_fingerprints() {
+        let base = Snapshot::new(vec![relation("public")], vec![], vec![], 0);
+        let mut value = serde_json::to_value(&base).unwrap();
+        assert!(value.get("spanner_indexes").is_none());
+        assert!(value.get("spanner_pg").is_none());
+        let restored: Snapshot = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(restored, base);
+        let mut extended = base.clone();
+        extended.spanner_indexes = vec![SpannerIndex { schema: "public".into(), table: "items".into(), name: "by_id".into(), index_type: "INDEX".into(), key_columns: vec!["id".into()], null_filtered: false }];
+        extended.spanner_pg = true;
+        assert_eq!(extended.clone().with_constraints(vec![]).fingerprint, base.fingerprint);
+        assert_eq!(catalog_fingerprint(&extended), catalog_fingerprint(&base));
+        assert_eq!(serde_json::from_value::<Snapshot>(serde_json::to_value(&extended).unwrap()).unwrap(), extended);
+        value.as_object_mut().unwrap().remove("captured_schemas");
+        assert_eq!(serde_json::from_value::<Snapshot>(value).unwrap().fingerprint, base.fingerprint);
     }
     #[test]
     fn captured_schemas_preserve_fingerprint_and_default_for_legacy_snapshots() {

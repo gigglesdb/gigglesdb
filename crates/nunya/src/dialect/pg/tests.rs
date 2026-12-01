@@ -1187,6 +1187,7 @@ fn between_operator_names_match_kinds() {
             };
             op.sval = name.into();
             let mut state = State {
+                hints: Default::default(),
                 sql: "SELECT 1 BETWEEN 1 AND 3".into(),
                 snapshot: &snapshot,
                 policy: &policy,

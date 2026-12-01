@@ -258,3 +258,10 @@ GoogleSQL IN UNNEST(@values) and IN UNNEST([@a, @b]), including NOT IN, use elem
 GoogleSQL also analyses GET_NEXT_SEQUENCE_VALUE(SEQUENCE sequence_name), TO_JSON_STRING, ARRAY_LENGTH, COUNTIF, TIMESTAMP_ADD/SUB and OFFSET/SAFE_OFFSET/ORDINAL/SAFE_ORDINAL subscripts. Transformations require plain inputs. COUNTIF conditions use WHERE rules. JSON_QUERY_ARRAY projections use the same JSON path filtering as JSON_QUERY; protected arrays cannot be measured or ordered. The mutation sentinel spanner.commit_timestamp() is server-generated only for TIMESTAMP columns.
 
 GoogleSQL JSON_VALUE, JSON_QUERY and JSON_QUERY_ARRAY on SHOW JSON columns without path rules return plain results. JSON_VALUE leaves can be grouped and ordered when the column is SHOW or an explicit Show path rule permits the leaf. Masked/blind JSON without rules and protected or unlisted Tokenize paths remain refused in grouping and ordering.
+
+Spanner SQL accepts a checked subset of optimizer hints (`@{...}` in native
+GoogleSQL, `/*@ ... */` in Spanner PostgreSQL). `FORCE_INDEX` permits `_BASE_TABLE`
+or an ordinary index whose complete key is explicitly shown; protected or unknown
+keys, MERGE_JOIN, and ordering optimizations are refused. Lock hints require write
+admission. Accepted hint bytes are forwarded unchanged. See [SQL support](site/docs/sql.html#spanner-hints)
+and the [pre-existing ordering residual](site/docs/limitations.html#spanner-ordering).

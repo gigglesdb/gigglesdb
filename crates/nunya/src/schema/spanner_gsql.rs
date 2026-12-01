@@ -32,6 +32,9 @@ const VIEWS: &str = "SELECT TABLE_SCHEMA,TABLE_NAME,VIEW_DEFINITION FROM INFORMA
 const STREAMS: &str = "SELECT CHANGE_STREAM_NAME,TABLE_SCHEMA,TABLE_NAME FROM INFORMATION_SCHEMA.CHANGE_STREAM_TABLES";
 // Key columns of unique secondary indexes (STORING columns have no ordinal).
 const UNIQUE_INDEXES: &str = "SELECT ic.TABLE_SCHEMA,ic.TABLE_NAME,ic.INDEX_NAME,ic.COLUMN_NAME,ic.ORDINAL_POSITION,i.IS_NULL_FILTERED FROM INFORMATION_SCHEMA.INDEX_COLUMNS ic JOIN INFORMATION_SCHEMA.INDEXES i ON i.TABLE_SCHEMA=ic.TABLE_SCHEMA AND i.TABLE_NAME=ic.TABLE_NAME AND i.INDEX_NAME=ic.INDEX_NAME WHERE i.IS_UNIQUE AND i.INDEX_TYPE<>'PRIMARY_KEY' AND ic.ORDINAL_POSITION IS NOT NULL AND ic.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
+// All access paths, independently of unique constraint coverage. A LEFT JOIN
+// keeps an index with unknown key metadata present so FORCE_INDEX fails closed.
+const INDEXES: &str = "SELECT i.TABLE_SCHEMA,i.TABLE_NAME,i.INDEX_NAME,i.INDEX_TYPE,i.IS_NULL_FILTERED,ic.COLUMN_NAME,ic.ORDINAL_POSITION FROM INFORMATION_SCHEMA.INDEXES i LEFT JOIN INFORMATION_SCHEMA.INDEX_COLUMNS ic ON i.TABLE_SCHEMA=ic.TABLE_SCHEMA AND i.TABLE_NAME=ic.TABLE_NAME AND i.INDEX_NAME=ic.INDEX_NAME AND ic.ORDINAL_POSITION IS NOT NULL WHERE i.INDEX_TYPE<>'PRIMARY_KEY' AND i.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
 const CONSTRAINTS: &str = "SELECT tc.TABLE_SCHEMA,tc.TABLE_NAME,tc.CONSTRAINT_SCHEMA,tc.CONSTRAINT_NAME,tc.CONSTRAINT_TYPE,cc.CHECK_CLAUSE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc LEFT JOIN INFORMATION_SCHEMA.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
 const KEY_COLUMNS: &str = "SELECT CONSTRAINT_SCHEMA,CONSTRAINT_NAME,TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,ORDINAL_POSITION FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
 // For a foreign key these are the referenced columns; for a check, the columns it reads.
@@ -255,11 +258,43 @@ pub async fn load_gsql_snapshot(
             constraints = super::constraints::spanner_coverage(&relations, &rows)?;
         }
     }
-    Ok(
-        Snapshot::new(relations, dependents, vec![String::new()], now_unix_ms)
+    let indexes = index_rows(&runner.query(INDEXES).await.map_err(|_| unavailable())?, &relations)?;
+    let mut snapshot = Snapshot::new(relations, dependents, vec![String::new()], now_unix_ms)
             .with_column_ids(column_ids)
-            .with_constraints(constraints),
-    )
+            .with_constraints(constraints);
+    snapshot.spanner_indexes = indexes;
+    Ok(snapshot)
+}
+/// Decode access-path rows without changing unique constraint coverage or fingerprints.
+pub(crate) fn index_rows(rows: &[Vec<Option<String>>], relations: &[Relation]) -> Result<Vec<super::SpannerIndex>, Refusal> {
+    use std::collections::BTreeMap;
+    type IndexKeys = BTreeMap<(String, String, String), (super::SpannerIndex, BTreeMap<u64, String>)>;
+    let mut indexes = IndexKeys::new();
+    for row in rows {
+        let schema = cell(row,0)?;
+        let table = cell(row,1)?;
+        if !relations.iter().any(|r| r.schema == schema && r.name == table) { continue; }
+        let name = cell(row,2)?;
+        let index_type = cell(row,3)?;
+        let null_filtered = match cell(row,4)? { "true" | "YES" => true, "false" | "NO" => false, _ => return Err(unavailable()) };
+        let (index, columns) = indexes.entry((schema.into(),table.into(),name.into())).or_insert_with(|| (super::SpannerIndex {
+            schema: schema.into(), table: table.into(), name: name.into(), index_type: index_type.into(), key_columns: vec![], null_filtered,
+        },BTreeMap::new()));
+        if index.index_type != index_type || index.null_filtered != null_filtered { return Err(unavailable()); }
+        match (optional(row,5)?,optional(row,6)?) {
+            (Some(column),Some(ordinal)) => {
+                let ordinal = ordinal.parse::<u64>().map_err(|_| unavailable())?;
+                if ordinal == 0 || columns.insert(ordinal,column).is_some() { return Err(unavailable()); }
+            }
+            (None,None) => {},
+            _ => return Err(unavailable()),
+        }
+    }
+    Ok(indexes.into_values().map(|(mut index, columns)| {
+        // Missing ordinals make the key unknown rather than approving a partial key.
+        if columns.keys().copied().eq(1..=columns.len() as u64) { index.key_columns = columns.into_values().collect(); }
+        index
+    }).collect())
 }
 /// Map GoogleSQL types, retaining unsupported names for fail-closed validation.
 pub fn map_spanner_type(t: &str) -> ColumnType {
@@ -363,6 +398,7 @@ pub(crate) mod tests {
                     PRIMARY_KEY => vec![row(&["", "Users", "Email", "1"])],
                     VIEWS => vec![row(&["", "Names", "SELECT Email FROM USERS"])],
                     STREAMS => vec![row(&["audit", "", "Users"])],
+                    INDEXES => vec![],
                     UNIQUE_INDEXES => vec![row(&["", "Users", "ByGenerated", "Generated", "1", "false"])],
                     CONSTRAINTS => vec![
                         row(&["", "Users", "", "CK_IS_NOT_NULL_Users_Email", "CHECK", "Email IS NOT NULL"]),
@@ -374,6 +410,25 @@ pub(crate) mod tests {
                 })
             })
         }
+    }
+    #[test]
+    fn secondary_index_keys_preserve_order_and_unique_coverage() {
+        let relation = Relation { schema: "".into(), name: "records".into(), kind: RelationKind::Table, columns: vec![], primary_key: vec![], view_definition: None };
+        let rows = vec![row(&["","records","by_key","INDEX","false","b","2"]),row(&["","records","by_key","INDEX","false","a","1"]),row(&["","records","unknown_key","SEARCH","true","NULL","NULL"])];
+        let indexes = index_rows(&rows, std::slice::from_ref(&relation)).unwrap();
+        assert_eq!(indexes[0].key_columns,["a","b"]);
+        assert!(indexes[1].key_columns.is_empty());
+        assert!(indexes[1].null_filtered);
+        assert!(!INDEXES.contains("i.IS_UNIQUE"));
+        assert!(INDEXES.contains("ic.ORDINAL_POSITION IS NOT NULL"));
+        let base = Snapshot::new(vec![relation],vec![],vec![],0);
+        let mut loaded = base.clone(); loaded.spanner_indexes = indexes;
+        assert_eq!(loaded.clone().with_constraints(vec![]).fingerprint,base.fingerprint);
+        assert_eq!(loaded.constraints,base.constraints);
+        let gaps = vec![row(&["","records","by_key","INDEX","false","b","2"])];
+        assert!(index_rows(&gaps,&loaded.relations).unwrap()[0].key_columns.is_empty());
+        let duplicate = vec![rows[0].clone(),rows[0].clone()];
+        assert!(index_rows(&duplicate,&loaded.relations).is_err());
     }
     #[tokio::test]
     async fn snapshot_and_conservative_dependents() {
@@ -447,7 +502,7 @@ pub(crate) mod tests {
             (ConstraintKind::Unique, "ByGenerated", vec!["Generated".to_owned()], true),
             (ConstraintKind::Check, "PositiveGenerated", vec!["Generated".to_owned()], false),
         ]);
-        for sql in [TABLES, COLUMNS, PRIMARY_KEY, VIEWS, UNIQUE_INDEXES, CONSTRAINTS, KEY_COLUMNS, USAGE] {
+        for sql in [TABLES, COLUMNS, PRIMARY_KEY, VIEWS, INDEXES, UNIQUE_INDEXES, CONSTRAINTS, KEY_COLUMNS, USAGE] {
             assert_eq!(
                 load_gsql_snapshot(&Fake { fail: Some(sql) }, 0)
                     .await

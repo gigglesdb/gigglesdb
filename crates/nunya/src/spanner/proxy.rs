@@ -1084,6 +1084,8 @@ impl NunyaSpanner {
         policy: &Policy,
         snapshot: &Snapshot,
     ) -> Result<SqlPlan, Status> {
+        let (hints, _) = crate::dialect::spanner_hints::Hints::gsql(sql).map_err(status)?;
+        if hints.requires_write() { self.admit_write(who)?; }
         let (stmt, names) = lower_gsql(sql, snapshot, policy).map_err(status)?;
         let mut plan = check(&stmt, policy, snapshot).map_err(status)?;
 
@@ -2397,6 +2399,8 @@ fn mutation_value_mut<'a>(m: &'a mut Mutation, pos: &ValuePosition) -> Option<&'
 // Only internally generated replacements reach this splicer. Reject overlaps,
 // invalid UTF-8 boundaries and unconsumed literal rewrites before forwarding.
 fn splice_sql(sql: &str, inputs: &[InputRewrite]) -> Result<String, Status> {
+    let (hints, _) = crate::dialect::spanner_hints::Hints::gsql(sql).map_err(status)?;
+    hints.check_spans(inputs).map_err(status)?;
     let mut replacements = vec![];
     for input in inputs {
         match input {
@@ -5788,6 +5792,67 @@ mod tests {
         wait_for(|| f.svc.ctx.registry.list_session(&f.alice).is_empty()).await;
         assert_eq!(*f.fake.deleted.lock().unwrap(), vec![name]);
         assert!(f.svc.watchers.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn hints_combine_with_unnest_and_sequence_then_return() {
+        let f = Fixture::new().await;
+        let sql = "@{SCAN_METHOD=ROW} SELECT email FROM customers@{FORCE_INDEX=_BASE_TABLE} WHERE email IN UNNEST(@tokens)";
+        let mut req = f.query(sql).await;
+        req.params = Some(prost_types::Struct {
+            fields: [("tokens".into(), Value {
+                kind: Some(prost_types::value::Kind::ListValue(ListValue {
+                    values: vec![f.token(), f.token()],
+                })),
+            })].into(),
+        });
+        f.svc.execute_sql(f.request(req, "alice")).await.unwrap();
+        {
+            let seen = f.fake.seen.lock().unwrap();
+            let forwarded = seen.last().unwrap();
+            assert_eq!(forwarded.sql, sql);
+            let Some(prost_types::value::Kind::ListValue(values)) =
+                &forwarded.params.as_ref().unwrap().fields["tokens"].kind
+            else { panic!("array"); };
+            assert_eq!(values.values, vec![text("private@example.com"); 2]);
+        }
+
+        let mut snapshot = (**f.svc.ctx.snapshot.read().unwrap()).clone();
+        snapshot.relations[0].columns.push(Column {
+            name: "id".into(), ty: ColumnType::Int8, nullable: false,
+            generated: None, default: None,
+        });
+        *f.svc.ctx.snapshot.write().unwrap() = Arc::new(snapshot);
+        let mut policy = (**f.svc.ctx.policy.read().unwrap()).clone();
+        policy.columns.insert(ColumnRef {
+            schema: "".into(), table: "customers".into(), column: "id".into(),
+        }, Treatment::Masked { placeholder: None });
+        *f.svc.ctx.policy.write().unwrap() = Arc::new(policy);
+        let sql = "@{SCAN_METHOD=ROW,\n USE_ADDITIONAL_PARALLELISM=TRUE} /* \u{00e9} */ INSERT INTO customers (id, email) VALUES (GET_NEXT_SEQUENCE_VALUE(SEQUENCE store.seq), @v) THEN RETURN email;";
+        let mut req = f.query(sql).await;
+        req.params = Some(prost_types::Struct {
+            fields: [("v".into(), f.token())].into(),
+        });
+        let result = f.svc.execute_sql(f.request(req, "alice")).await.unwrap().into_inner();
+        assert_eq!(result.rows[0].values, vec![f.token()]);
+        let seen = f.fake.seen.lock().unwrap();
+        let forwarded = seen.last().unwrap();
+        assert_eq!(forwarded.sql, sql);
+        assert_eq!(forwarded.params.as_ref().unwrap().fields["v"], text("private@example.com"));
+    }
+    #[tokio::test]
+    async fn hint_lock_admission_and_original_forwarding() {
+        let f = Fixture::new().await;
+        let sql = "@{SCAN_METHOD=ROW} SELECT email FROM customers@{FORCE_INDEX=_BASE_TABLE}";
+        let req = f.query(sql).await;
+        f.svc.execute_sql(f.request(req, "alice")).await.unwrap();
+        assert_eq!(f.fake.seen.lock().unwrap().last().unwrap().sql, sql);
+        reduce_grant(&f);
+        for value in ["SHARED", "EXCLUSIVE"] {
+            let sql = format!("@{{LOCK_SCANNED_RANGES={value}}} SELECT email FROM customers");
+            let req = f.query(&sql).await;
+            assert_read_only(f.svc.execute_sql(f.request(req,"alice")).await.unwrap_err());
+        }
+        assert!(splice_sql(sql, &[InputRewrite::ReplaceSpan { span: crate::ir::Span { start: 0, end: sql.len() }, text: "SELECT 1".into() }]).is_err());
     }
     #[tokio::test]
     async fn read_only_session_refuses_writes() {

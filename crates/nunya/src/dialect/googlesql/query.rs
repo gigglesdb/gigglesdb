@@ -410,6 +410,10 @@ impl State<'_> {
                     );
                 }
                 let r = self.relation(name)?;
+                if self.view_depth == 0 {
+                    let end = crate::dialect::spanner_hints::offset(self.sql, name.0.last().ok_or_else(refuse)?.span.end)?;
+                    self.hints.table(end, &r, self.snapshot, self.policy)?;
+                }
                 let os = match r.kind {
                     RelationKind::Table => self.table_outputs(&r),
                     RelationKind::View => {
@@ -498,6 +502,10 @@ impl State<'_> {
         for j in &t.joins {
             if j.global {
                 return Err(refuse());
+            }
+            if self.view_depth == 0 && let a::TableFactor::Table { name, .. } = &j.relation {
+                let start = crate::dialect::spanner_hints::offset(self.sql, name.0.first().ok_or_else(refuse)?.span.start)?;
+                self.hints.join(self.sql, start);
             }
             let mut right = self.factor_visible(&j.relation, &scope)?;
             let constraint = match &j.join_operator {

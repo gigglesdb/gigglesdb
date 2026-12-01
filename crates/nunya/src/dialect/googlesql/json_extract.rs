@@ -523,7 +523,7 @@ mod tests {
     }
     #[test]
     fn sequence_analysis_preserves_following_json_rewrite_offsets() {
-        let sql = "/* \u{00e9} */ SELECT GET_NEXT_SEQUENCE_VALUE(SEQUENCE store.seq), JSON_VALUE(doc, '$.secret') FROM docs";
+        let sql = "@{SCAN_METHOD=ROW,\n USE_ADDITIONAL_PARALLELISM=TRUE} /* \u{00e9} */ SELECT GET_NEXT_SEQUENCE_VALUE(SEQUENCE store.seq), JSON_VALUE(doc, '$.secret') FROM docs@{FORCE_INDEX=_BASE_TABLE}";
         let checked = plan(sql, JsonMode::Tokenize).unwrap();
         let replacements = checked.inputs.into_iter().map(|input| match input {
             InputRewrite::ReplaceSpan { span, text } => (span, text),
