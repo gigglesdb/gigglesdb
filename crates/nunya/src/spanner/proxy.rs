@@ -5840,6 +5840,24 @@ mod tests {
         assert_eq!(forwarded.params.as_ref().unwrap().fields["v"], text("private@example.com"));
     }
     #[tokio::test]
+    async fn catalog_read_forwards_original_sql_and_plain_object_names() {
+        let f = Fixture::new().await;
+        *f.fake.json_result.lock().unwrap() = Some(ResultSet {
+            metadata: Some(ResultSetMetadata { row_type: Some(StructType { fields: vec![struct_type::Field { name: "TABLE_NAME".into(), r#type: Some(Type { code: TypeCode::String as i32, ..Default::default() }) }] }), ..Default::default() }),
+            rows: vec![ListValue { values: vec![text("records")] }], ..Default::default()
+        });
+        let sql = "SELECT TABLE_NAME FROM `INFORMATION_SCHEMA.TABLES` WHERE TABLE_SCHEMA=''";
+        let req = f.query(sql).await;
+        let response = f.svc.execute_sql(f.request(req,"alice")).await.unwrap().into_inner();
+        assert_eq!(f.fake.seen.lock().unwrap().last().unwrap().sql,sql);
+        assert_eq!(response.rows[0].values[0],text("records"));
+        for sql in ["SELECT * FROM INFORMATION_SCHEMA.TABLES","SELECT VIEW_DEFINITION FROM INFORMATION_SCHEMA.VIEWS"] {
+            let req = f.query(sql).await;
+            let error = f.svc.execute_sql(f.request(req,"alice")).await.unwrap_err();
+            assert!(error.message().contains("NY005"));
+        }
+    }
+    #[tokio::test]
     async fn hint_lock_admission_and_original_forwarding() {
         let f = Fixture::new().await;
         let sql = "@{SCAN_METHOD=ROW} SELECT email FROM customers@{FORCE_INDEX=_BASE_TABLE}";
@@ -6063,7 +6081,7 @@ mod sql_splice_tests {
         let r = |start, end, text: &str| InputRewrite::ReplaceSpan { span: Span { start, end }, text: text.into() };
         assert_eq!(splice_sql("abc def ghi", &[r(8,11,"z"), r(0,3,"x")]).unwrap(), "x def z");
         assert_eq!(splice_sql("unchanged", &[]).unwrap(), "unchanged");
-        for inputs in [vec![r(0,3,"x"),r(2,4,"y")],vec![r(0,0,"x")],vec![r(0,99,"x")],vec![r(1,2,"x")]] { assert!(splice_sql("éabc", &inputs).is_err()); }
+        for inputs in [vec![r(0,3,"x"),r(2,4,"y")],vec![r(0,0,"x")],vec![r(0,99,"x")],vec![r(1,2,"x")]] { assert!(splice_sql("Ã©abc", &inputs).is_err()); }
         assert!(splice_sql("x", &[InputRewrite::DecryptLiteral { span: Span { start: 0, end: 1 }, domain: DomainName("d".into()), ty: ColumnType::Text }]).is_err());
     }
     #[test]

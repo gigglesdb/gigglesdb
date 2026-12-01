@@ -265,3 +265,9 @@ or an ordinary index whose complete key is explicitly shown; protected or unknow
 keys, MERGE_JOIN, and ordering optimizations are refused. Lock hints require write
 admission. Accepted hint bytes are forwarded unchanged. See [SQL support](site/docs/sql.html#spanner-hints)
 and the [pre-existing ordering residual](site/docs/limitations.html#spanner-ordering).
+
+Native GoogleSQL supports SELECT over a fixed names-only INFORMATION_SCHEMA
+subset. List columns explicitly: stars, expression/option/definition columns,
+user-data joins, writes, and SPANNER_SYS are refused. Object names are not hidden
+by policy. Spanner PostgreSQL metadata remains refused. See the [view and column
+allowlist](site/docs/sql.html#information-schema).

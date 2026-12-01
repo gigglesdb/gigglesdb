@@ -204,6 +204,7 @@ impl State<'_> {
                 if self.view_depth == 0 && self.snapshot.spanner_pg {
                     self.hints.pg_table(&self.sql, r.location, &relation, self.snapshot, self.policy)?;
                 }
+                if self.snapshot.spanner_pg && (relation.schema.eq_ignore_ascii_case("information_schema") || relation.schema.eq_ignore_ascii_case("spanner_sys")) { return Err(refuse()); }
                 let outputs = match relation.kind {
                     RelationKind::Table => relation
                         .columns

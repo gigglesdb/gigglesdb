@@ -49,6 +49,7 @@ impl State<'_> {
                 &r.relname,
             )
             .ok_or_else(refuse)?;
+        if self.snapshot.spanner_pg && (relation.schema.eq_ignore_ascii_case("information_schema") || relation.schema.eq_ignore_ascii_case("spanner_sys")) { return Err(refuse()); }
         if relation.kind != RelationKind::Table {
             return Err(refuse());
         }

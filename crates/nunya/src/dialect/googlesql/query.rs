@@ -318,6 +318,7 @@ impl State<'_> {
                     os.push(e.output(name))
                 }
                 a::SelectItem::Wildcard(opts) | a::SelectItem::QualifiedWildcard(_, opts) => {
+                    if self.catalog_read { return Err(Refusal::new(NyCode::MaskedExpression, "metadata star is not exposed")); }
                     if *opts != a::WildcardAdditionalOptions::default() {
                         return Err(refuse());
                     }
@@ -416,6 +417,7 @@ impl State<'_> {
                 }
                 let os = match r.kind {
                     RelationKind::Table => self.table_outputs(&r),
+                    RelationKind::Other if catalog::is_schema(&r.schema) => self.table_outputs(&r),
                     RelationKind::View => {
                         if self.view_depth >= 8 {
                             return Err(refuse());
@@ -613,7 +615,7 @@ impl State<'_> {
             self.factor(t)
         }
     }
-    fn write_scope(&self, t: &a::TableFactor) -> Result<Scope> {
+    fn write_scope(&mut self, t: &a::TableFactor) -> Result<Scope> {
         match t {
             a::TableFactor::Table {
                 name,

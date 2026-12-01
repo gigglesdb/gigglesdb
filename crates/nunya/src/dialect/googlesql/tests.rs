@@ -152,7 +152,6 @@ fn writes() {
 fn refusals() {
     let (s, p) = fixture();
     for sql in [
-        "SELECT * FROM INFORMATION_SCHEMA.TABLES",
         "SELECT SOME_UNKNOWN_FN(1)",
         "SELECT 1; SELECT 2",
         "",
@@ -163,6 +162,7 @@ fn refusals() {
             NyCode::NotAnalysable
         )
     }
+    assert_eq!(lower_gsql("SELECT * FROM INFORMATION_SCHEMA.TABLES", &s, &p).unwrap_err().code, NyCode::MaskedExpression);
     assert_eq!(
         lower("CREATE TABLE x (a INT64)").kind,
         StatementKind::Refused(NyCode::StatementNotAllowed)

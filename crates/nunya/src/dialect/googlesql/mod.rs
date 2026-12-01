@@ -15,6 +15,7 @@ use sqlparser::{
     tokenizer::{Token, TokenWithSpan, Tokenizer, Word},
 };
 use std::collections::{BTreeMap, BTreeSet};
+mod catalog;
 mod expr;
 mod json_extract;
 mod query;
@@ -45,6 +46,8 @@ type Scope = Vec<Bound>;
 struct State<'a> {
     sql: &'a str,
     hints: crate::dialect::spanner_hints::Hints,
+    catalog_read: bool,
+    user_read: bool,
     json_outputs: Vec<(usize, OutputRewrite)>,
     json_inputs: Vec<InputRewrite>,
     snapshot: &'a Snapshot,
@@ -237,7 +240,7 @@ pub fn lower_gsql(
         }
     }
     let mut s = State {
-        sql, hints, json_outputs: vec![], json_inputs: vec![],
+        sql, hints, catalog_read: false, user_read: false, json_outputs: vec![], json_inputs: vec![],
         snapshot,
         policy,
         stmt: ResolvedStatement {
@@ -265,6 +268,7 @@ pub fn lower_gsql(
         sequence_calls,
     };
     s.statement(&parsed[0])?;
+    if s.catalog_read && (s.user_read || s.stmt.kind != StatementKind::Select) { return Err(refuse()); }
     s.hints.finish(&s.json_inputs)?;
     if !s.json_outputs.is_empty() || !s.json_inputs.is_empty() {
         if s.stmt.kind != StatementKind::Select { return Err(refuse()); }
@@ -353,17 +357,25 @@ impl State<'_> {
                     .iter()
                     .any(|b| b.table.to_lowercase() == names[names.len() - 2].value.to_lowercase())
             {
-                return Err(refuse());
+                return Err(if self.catalog_read { Refusal::new(NyCode::MaskedExpression, "metadata column is not exposed") } else { refuse() });
             }
         }
-        Err(refuse())
+        Err(if self.catalog_read { Refusal::new(NyCode::MaskedExpression, "metadata column is not exposed") } else { refuse() })
     }
-    fn relation(&self, name: &a::ObjectName) -> Result<crate::schema::Relation> {
+    fn relation(&mut self, name: &a::ObjectName) -> Result<crate::schema::Relation> {
         let (schema, table) = match name.0.as_slice() {
-            [t] => ("", t.value.as_str()),
+            [t] => t.value.split_once('.').filter(|(schema,_)| catalog::is_schema(schema) || catalog::is_system(schema)).unwrap_or(("",t.value.as_str())),
             [s, t] => (s.value.as_str(), t.value.as_str()),
             _ => return Err(refuse()),
         };
+        if catalog::is_system(schema) { return Err(refuse()); }
+        if catalog::is_schema(schema) {
+            if self.user_read { return Err(refuse()); }
+            self.catalog_read = true;
+            return catalog::relation(table).ok_or_else(refuse);
+        }
+        if self.catalog_read { return Err(refuse()); }
+        self.user_read = true;
         let mut rs = self.snapshot.relations.iter().filter(|r| {
             r.schema.to_lowercase() == schema.to_lowercase()
                 && r.name.to_lowercase() == table.to_lowercase()
@@ -416,7 +428,8 @@ impl State<'_> {
                     table: r.name.clone(),
                     column: c.name.clone(),
                 };
-                let label = self.label(&col);
+                let metadata = catalog::is_schema(&r.schema);
+                let label = if metadata { Label::Plain } else { self.label(&col) };
                 Output {
                     base: r.kind == RelationKind::Table,
                     inputs: if label == Label::Plain {
@@ -427,7 +440,7 @@ impl State<'_> {
                     ir: OutputColumn {
                         name: c.name.clone(),
                         label,
-                        source: Some(col),
+                        source: if metadata { None } else { Some(col) },
                         ty: Some(c.ty.clone()),
                     },
                 }
