@@ -10,10 +10,20 @@ use std::{future::Future, pin::Pin};
 /// Asynchronous catalog-query result.
 pub type QueryResult<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<Vec<Option<String>>>, Refusal>> + Send + 'a>>;
+/// Asynchronous database-DDL result.
+pub type DdlResult<'a> = Pin<Box<dyn Future<Output = Result<Vec<String>, Refusal>> + Send + 'a>>;
 /// Executes constant catalog SQL and converts cells to text.
 pub trait SqlRunner: Send + Sync {
     /// Execute a catalog query.
     fn query<'a>(&'a self, sql: &'a str) -> QueryResult<'a>;
+    /// The database DDL statements (`GetDatabaseDdl`), which state the column
+    /// pairing of composite foreign keys. A runner that cannot read them
+    /// reports them unavailable, and the snapshot pairs keys without them.
+    fn ddl(&self) -> DdlResult<'_> {
+        Box::pin(async { Err(unavailable()) })
+    }
+    /// Observe a needed DDL read; persistent runners may report state changes.
+    fn ddl_status(&self, _available: bool, _unpaired_keys: usize) {}
 }
 const TABLES: &str = "SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE IN ('BASE TABLE','VIEW') AND TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS') ORDER BY TABLE_SCHEMA,TABLE_NAME";
 const COLUMNS: &str = "SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,ORDINAL_POSITION,IS_NULLABLE,SPANNER_TYPE,IS_GENERATED,GENERATION_EXPRESSION,COLUMN_DEFAULT FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS') ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION";
@@ -220,13 +230,31 @@ pub async fn load_gsql_snapshot(
         }
     }
     // Constraint coverage is required: a write guard without it would miss guess oracles.
-    let rows = super::constraints::SpannerConstraintRows {
+    let mut rows = super::constraints::SpannerConstraintRows {
         unique_index_columns: runner.query(UNIQUE_INDEXES).await.map_err(|_| unavailable())?,
         constraints: runner.query(CONSTRAINTS).await.map_err(|_| unavailable())?,
         key_columns: runner.query(KEY_COLUMNS).await.map_err(|_| unavailable())?,
         usage: runner.query(USAGE).await.map_err(|_| unavailable())?,
+        ddl: None,
     };
-    let constraints = super::constraints::spanner_coverage(&relations, &rows)?;
+    let mut constraints = super::constraints::spanner_coverage(&relations, &rows)?;
+    let unpaired_keys = constraints
+        .iter()
+        .filter(|c| {
+            c.kind == super::ConstraintKind::FkReferencing
+                && !c.inexact
+                && !c.paired
+                && c.columns.len() >= 2
+        })
+        .count();
+    if unpaired_keys > 0 {
+        let ddl = runner.ddl().await;
+        runner.ddl_status(ddl.is_ok(), unpaired_keys);
+        if let Ok(statements) = ddl {
+            rows.ddl = Some((super::spanner_ddl::DdlDialect::GoogleSql, statements));
+            constraints = super::constraints::spanner_coverage(&relations, &rows)?;
+        }
+    }
     Ok(
         Snapshot::new(relations, dependents, vec![String::new()], now_unix_ms)
             .with_column_ids(column_ids)
@@ -427,6 +455,95 @@ pub(crate) mod tests {
                     .code,
                 NyCode::SchemaStale
             );
+        }
+    }
+    /// A composite all-STRING foreign key, with the DDL readable or not.
+    struct Keyed(Option<Vec<String>>);
+    impl SqlRunner for Keyed {
+        fn query<'a>(&'a self, sql: &'a str) -> QueryResult<'a> {
+            Box::pin(async move {
+                Ok(match sql {
+                    TABLES => vec![row(&["", "shops", "BASE TABLE"]), row(&["", "coupons", "BASE TABLE"])],
+                    COLUMNS => [("shops", "shop_id"), ("shops", "owner_id"), ("coupons", "owner_ref"), ("coupons", "shop_ref")]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (t, c))| row(&["", t, c, &(i % 2 + 1).to_string(), "NO", "STRING(MAX)", "NEVER", "NULL", "NULL"]))
+                        .collect(),
+                    CONSTRAINTS => vec![row(&["", "coupons", "", "fk_coupons_shop", "FOREIGN KEY", "NULL"])],
+                    KEY_COLUMNS => vec![
+                        row(&["", "fk_coupons_shop", "", "coupons", "owner_ref", "1"]),
+                        row(&["", "fk_coupons_shop", "", "coupons", "shop_ref", "2"]),
+                    ],
+                    USAGE => vec![
+                        row(&["", "fk_coupons_shop", "", "shops", "owner_id"]),
+                        row(&["", "fk_coupons_shop", "", "shops", "shop_id"]),
+                    ],
+                    _ => vec![],
+                })
+            })
+        }
+        fn ddl(&self) -> DdlResult<'_> {
+            let ddl = self.0.clone();
+            Box::pin(async move { ddl.ok_or_else(|| Refusal::new(NyCode::SchemaStale, "permission denied")) })
+        }
+    }
+    #[tokio::test]
+    async fn composite_foreign_keys_pair_from_the_ddl_when_it_is_readable() {
+        let ddl = vec![
+            "CREATE TABLE shops (\n  shop_id STRING(MAX) NOT NULL,\n  owner_id STRING(MAX) NOT NULL,\n) PRIMARY KEY(shop_id, owner_id)".to_owned(),
+            "CREATE TABLE coupons (\n  owner_ref STRING(MAX) NOT NULL,\n  shop_ref STRING(MAX) NOT NULL,\n  CONSTRAINT fk_coupons_shop FOREIGN KEY(shop_ref, owner_ref) REFERENCES shops(owner_id, shop_id),\n) PRIMARY KEY(owner_ref)".to_owned(),
+        ];
+        let key = |s: &Snapshot| {
+            let c = s.constraints.iter().find(|c| c.kind == ConstraintKind::FkReferencing).unwrap();
+            (c.paired, c.columns.iter().cloned().zip(c.other.iter().map(|o| o.column.clone())).collect::<Vec<_>>())
+        };
+        let s = load_gsql_snapshot(&Keyed(Some(ddl)), 0).await.unwrap();
+        assert_eq!(
+            key(&s),
+            (true, vec![("owner_ref".to_owned(), "shop_id".to_owned()), ("shop_ref".to_owned(), "owner_id".to_owned())])
+        );
+        // An unreadable DDL never fails the snapshot; the key stays unpaired.
+        let s = load_gsql_snapshot(&Keyed(None), 0).await.unwrap();
+        assert!(!key(&s).0);
+        assert_eq!(s.relations.len(), 2);
+    }
+    struct Counting {
+        calls: std::sync::atomic::AtomicUsize,
+        mode: u8,
+    }
+    impl SqlRunner for Counting {
+        fn query<'a>(&'a self, sql: &'a str) -> QueryResult<'a> {
+            Box::pin(async move {
+                let mut rows = Keyed(None).query(sql).await?;
+                if self.mode == 0 && matches!(sql, CONSTRAINTS | KEY_COLUMNS | USAGE) {
+                    rows.clear();
+                }
+                if self.mode == 1 && sql == COLUMNS {
+                    // One INT64 on each side makes the type pairing unique.
+                    for row in &mut rows {
+                        if matches!(row[2].as_deref(), Some("shop_id" | "shop_ref")) {
+                            row[5] = Some("INT64".into());
+                        }
+                    }
+                }
+                Ok(rows)
+            })
+        }
+        fn ddl(&self) -> DdlResult<'_> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Err(unavailable()) })
+        }
+    }
+    #[tokio::test]
+    async fn ddl_is_requested_only_for_unpaired_composite_keys() {
+        for (mode, expected) in [(0, 0), (1, 0), (2, 1)] {
+            let runner = Counting { calls: Default::default(), mode };
+            let snapshot = load_gsql_snapshot(&runner, 0).await.unwrap();
+            assert_eq!(runner.calls.load(std::sync::atomic::Ordering::Relaxed), expected);
+            if mode > 0 {
+                let key = snapshot.constraints.iter().find(|c| c.kind == ConstraintKind::FkReferencing).unwrap();
+                assert_eq!(key.paired, mode == 1);
+            }
         }
     }
     /// Answers the column query with fixed rows and every other query with none.

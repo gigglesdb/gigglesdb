@@ -1113,3 +1113,140 @@ mod generators {
         );
     }
 }
+
+/// A Spanner composite foreign key whose columns are all STRING: column types
+/// cannot pair it, the database DDL can.
+mod spanner_ddl_pairing {
+    use super::*;
+    use crate::schema::{
+        constraints::{SpannerConstraintRows, spanner_coverage},
+        spanner_ddl::DdlDialect,
+    };
+
+    fn cells(values: &[&str]) -> Vec<Option<String>> {
+        values.iter().map(|v| Some((*v).to_owned())).collect()
+    }
+    /// shops (shop_id plain, owner_id blind in "people") referenced by
+    /// coupons (owner_ref blind in `owner_domain`, shop_ref plain), the
+    /// foreign key read from the information schema and, when given, the DDL.
+    fn setup(owner_domain: &str, ddl: Option<&str>) -> (Snapshot, Policy) {
+        let column = |name: &str, ty: ColumnType| Column {
+            name: name.into(),
+            ty,
+            nullable: false,
+            generated: None,
+            default: None,
+        };
+        let relations = vec![
+            Relation {
+                schema: "".into(),
+                name: "shops".into(),
+                kind: RelationKind::Table,
+                columns: vec![column("shop_id", ColumnType::Text), column("owner_id", ColumnType::Text)],
+                view_definition: None,
+                primary_key: vec!["shop_id".into(), "owner_id".into()],
+            },
+            Relation {
+                schema: "".into(),
+                name: "coupons".into(),
+                kind: RelationKind::Table,
+                columns: vec![
+                    column("id", ColumnType::Int8),
+                    column("owner_ref", ColumnType::Text),
+                    column("shop_ref", ColumnType::Text),
+                ],
+                view_definition: None,
+                primary_key: vec!["id".into()],
+            },
+        ];
+        let mut constraint = cells(&["", "coupons", "", "fk_coupons_shop", "FOREIGN KEY"]);
+        constraint.push(None);
+        let rows = SpannerConstraintRows {
+            constraints: vec![constraint],
+            key_columns: vec![
+                cells(&["", "fk_coupons_shop", "", "coupons", "owner_ref", "1"]),
+                cells(&["", "fk_coupons_shop", "", "coupons", "shop_ref", "2"]),
+            ],
+            usage: vec![
+                cells(&["", "fk_coupons_shop", "", "shops", "shop_id"]),
+                cells(&["", "fk_coupons_shop", "", "shops", "owner_id"]),
+            ],
+            ddl: ddl.map(|clause| (DdlDialect::GoogleSql, vec![format!("ALTER TABLE coupons ADD CONSTRAINT fk_coupons_shop {clause}")])),
+            ..Default::default()
+        };
+        let constraints = spanner_coverage(&relations, &rows).unwrap();
+        let mut policy = Policy {
+            retired_domains: Default::default(),
+            json_filters: Default::default(),
+            columns: BTreeMap::new(),
+            domains: BTreeMap::new(),
+            snapshot_max_age_ms: 0,
+            readlog: ReadLogSink::Stdout,
+        };
+        for (table, column, domain) in [
+            ("shops", "shop_id", None),
+            ("shops", "owner_id", Some("people")),
+            ("coupons", "id", None),
+            ("coupons", "owner_ref", Some(owner_domain)),
+            ("coupons", "shop_ref", None),
+        ] {
+            policy.columns.insert(
+                ColumnRef { schema: "".into(), table: table.into(), column: column.into() },
+                match domain {
+                    None => Treatment::Show,
+                    Some(domain) => Treatment::Blind { domain: DomainName(domain.into()) },
+                },
+            );
+        }
+        let snapshot = Snapshot::new(relations, vec![], vec!["".into()], 0).with_constraints(constraints);
+        let policy = crate::policy::effective::legacy_policy(policy, &snapshot);
+        (snapshot, policy)
+    }
+    const INSERT: &str = "INSERT INTO coupons (id, owner_ref, shop_ref) VALUES (1, @o, @s)";
+    const DELETE: &str = "DELETE FROM shops WHERE shop_id = @s";
+    fn run(setup: &(Snapshot, Policy), sql: &str) -> Result<RewritePlan, Refusal> {
+        let (statement, _) = lower_gsql(sql, &setup.0, &setup.1)?;
+        check(&statement, &setup.1, &setup.0)
+    }
+    fn insert_mutation(setup: &(Snapshot, Policy)) -> Result<RewritePlan, Refusal> {
+        let lowered = lower_mutation(
+            &Mutation {
+                operation: Some(mutation::Operation::Insert(write(
+                    "coupons",
+                    &["id", "owner_ref", "shop_ref"],
+                    vec![text("1"), text("tok"), text("s1")],
+                ))),
+            },
+            &setup.0,
+            &setup.1,
+        )?;
+        check(&lowered.stmt, &setup.1, &setup.0)
+    }
+
+    #[test]
+    fn ddl_pairing_allows_plain_and_same_domain_pairs() {
+        let paired = setup("people", Some("FOREIGN KEY (shop_ref, owner_ref) REFERENCES shops (shop_id, owner_id)"));
+        for sql in [INSERT, DELETE, "UPDATE coupons SET owner_ref = @o, shop_ref = @s WHERE id = 1"] {
+            run(&paired, sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+        }
+        let plan = insert_mutation(&paired).unwrap();
+        assert_eq!(plan.inputs.len(), 1, "only the blind column's token is decrypted");
+    }
+
+    #[test]
+    fn mismatched_or_unknown_pairings_are_refused() {
+        for (what, setup) in [
+            // The child's domain differs from the referenced column's.
+            ("other domain", setup("accounts", Some("FOREIGN KEY (shop_ref, owner_ref) REFERENCES shops (shop_id, owner_id)"))),
+            // The DDL pairs the blind column with the plain one, and the plain
+            // with the blind: names alone would have paired them otherwise.
+            ("crossed", setup("people", Some("FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (shop_id, owner_id)"))),
+            // No readable DDL: the one-domain rule refuses the mixed key.
+            ("no ddl", setup("people", None)),
+        ] {
+            refused(run(&setup, INSERT), NyCode::TokenOutsideDomain, what);
+            refused(run(&setup, DELETE), NyCode::TokenOutsideDomain, what);
+            refused(insert_mutation(&setup), NyCode::TokenOutsideDomain, what);
+        }
+    }
+}

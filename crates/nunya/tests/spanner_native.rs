@@ -358,3 +358,137 @@ async fn session_worked_example() {
         "gateway shuts down"
     );
 }
+/// `google.spanner.admin.database.v1.UpdateDatabaseDdlRequest` (the fields used).
+#[derive(Clone, PartialEq, prost::Message)]
+struct UpdateDatabaseDdlRequest {
+    #[prost(string, tag = "1")]
+    database: String,
+    #[prost(string, repeated, tag = "2")]
+    statements: Vec<String>,
+}
+/// `google.longrunning.Operation` (the fields read).
+#[derive(Clone, PartialEq, prost::Message)]
+struct Operation {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(bool, tag = "3")]
+    done: bool,
+}
+async fn update_ddl(endpoint: &str, database: &str, statements: Vec<String>) -> Result<Operation, String> {
+    let channel = Endpoint::from_shared(format!("http://{endpoint}"))
+        .unwrap()
+        .connect()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await.map_err(|e| e.to_string())?;
+    let codec: tonic::codec::ProstCodec<UpdateDatabaseDdlRequest, Operation> = Default::default();
+    grpc.unary(
+        Request::new(UpdateDatabaseDdlRequest {
+            database: database.into(),
+            statements,
+        }),
+        http::uri::PathAndQuery::from_static(
+            "/google.spanner.admin.database.v1.DatabaseAdmin/UpdateDatabaseDdl",
+        ),
+        codec,
+    )
+    .await
+    .map(tonic::Response::into_inner)
+    .map_err(|e| e.to_string())
+}
+#[tokio::test]
+#[ignore = "requires NUNYA_TEST_SPANNER_EMULATOR and NUNYA_TEST_SPANNER_DB"]
+async fn composite_foreign_keys_pair_from_the_emulator_ddl() {
+    use nunya::schema::{ConstraintKind, spanner_gsql::SqlRunner};
+    let endpoint = std::env::var("NUNYA_TEST_SPANNER_EMULATOR").unwrap_or_else(|_| {
+        panic!("missing required environment variable NUNYA_TEST_SPANNER_EMULATOR")
+    });
+    let database = std::env::var("NUNYA_TEST_SPANNER_DB")
+        .unwrap_or_else(|_| panic!("missing required environment variable NUNYA_TEST_SPANNER_DB"));
+    let mut nonce = [0u8; 4];
+    getrandom::fill(&mut nonce).unwrap();
+    let suffix = data_encoding::HEXLOWER.encode(&nonce);
+    let (shops, coupons, vouchers) = (
+        format!("shops_{suffix}"),
+        format!("coupons_{suffix}"),
+        format!("vouchers_{suffix}"),
+    );
+    // Every key column is a STRING, so only the DDL can pair them. The named
+    // key lists the referenced columns out of the referenced key's order; the
+    // unnamed key lists both sides crossed.
+    let created = update_ddl(
+        &endpoint,
+        &database,
+        vec![
+            format!("CREATE TABLE {shops} (shop_id STRING(MAX) NOT NULL, owner_id STRING(MAX) NOT NULL) PRIMARY KEY (shop_id, owner_id)"),
+            format!("CREATE TABLE {coupons} (id INT64 NOT NULL, owner_ref STRING(MAX), shop_ref STRING(MAX), CONSTRAINT fk_{coupons} FOREIGN KEY (owner_ref, shop_ref) REFERENCES {shops} (owner_id, shop_id)) PRIMARY KEY (id)"),
+            format!("CREATE TABLE {vouchers} (id INT64 NOT NULL, a_ref STRING(MAX), b_ref STRING(MAX)) PRIMARY KEY (id)"),
+            format!("ALTER TABLE {vouchers} ADD FOREIGN KEY (b_ref, a_ref) REFERENCES {shops} (owner_id, shop_id)"),
+        ],
+    )
+    .await
+    .unwrap();
+    eprintln!("schema change {} done={}", created.name, created.done);
+    let runner = nunya::spanner::catalog::CatalogRunner::new(
+        &nunya::spanner::proxy::SpannerUpstream::Emulator {
+            endpoint: format!("http://{endpoint}"),
+        },
+        database.clone(),
+    )
+    .await
+    .unwrap();
+    let mut snapshot = None;
+    for _ in 0..60 {
+        let loaded = nunya::schema::spanner_gsql::load_gsql_snapshot(&runner, 0)
+            .await
+            .unwrap();
+        if loaded.relations.iter().any(|r| r.name == vouchers)
+            && loaded.constraints.iter().filter(|c| c.table == vouchers).count() > 1
+        {
+            snapshot = Some(loaded);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let snapshot = snapshot.expect("tables visible");
+    let ddl = runner.ddl().await.expect("the emulator serves GetDatabaseDdl");
+    for statement in ddl.iter().filter(|s| s.contains(&suffix)) {
+        eprintln!("ddl: {statement}");
+    }
+    let pairs = |table: &str| {
+        let key = snapshot
+            .constraints
+            .iter()
+            .find(|c| c.table == table && c.kind == ConstraintKind::FkReferencing)
+            .unwrap();
+        let mut pairs: Vec<(String, String)> = key
+            .columns
+            .iter()
+            .cloned()
+            .zip(key.other.iter().map(|o| o.column.clone()))
+            .collect();
+        pairs.sort();
+        (key.paired, pairs)
+    };
+    let own = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(
+        pairs(&coupons),
+        (true, vec![own("owner_ref", "owner_id"), own("shop_ref", "shop_id")])
+    );
+    assert_eq!(
+        pairs(&vouchers),
+        (true, vec![own("a_ref", "shop_id"), own("b_ref", "owner_id")])
+    );
+    // Best effort: the names are unique to this run.
+    let _ = update_ddl(
+        &endpoint,
+        &database,
+        vec![
+            format!("DROP TABLE {vouchers}"),
+            format!("DROP TABLE {coupons}"),
+            format!("DROP TABLE {shops}"),
+        ],
+    )
+    .await;
+}

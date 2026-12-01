@@ -219,6 +219,8 @@ where
         constraints: query(CONSTRAINTS, false).await?,
         key_columns: query(KEY_COLUMNS, false).await?,
         usage: query(USAGE, false).await?,
+        // The PostgreSQL-wire route cannot read the database DDL.
+        ddl: None,
     };
     let constraints = super::constraints::spanner_coverage(&relations, &constraint_rows)?;
     let mut dependents = Vec::new();

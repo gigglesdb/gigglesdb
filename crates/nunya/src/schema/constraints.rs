@@ -3,7 +3,10 @@
 //! GoogleSQL and the PostgreSQL dialect expose the same views (upper- and
 //! lower-case names), so both loaders read the same row shapes and share this
 //! assembly. Every cell is text.
-use super::{ColumnRef, ConstraintCoverage, ConstraintKind, Relation, RelationKind};
+use super::{
+    ColumnRef, ConstraintCoverage, ConstraintKind, Relation, RelationKind,
+    spanner_ddl::{DdlDialect, DdlForeignKey},
+};
 use crate::{
     error::{NyCode, Refusal},
     value::ColumnType,
@@ -30,6 +33,9 @@ pub(crate) struct SpannerConstraintRows {
     /// CONSTRAINT_COLUMN_USAGE: constraint schema, constraint name, table
     /// schema, table, column.
     pub usage: Vec<Row>,
+    /// The database DDL statements and their dialect, when the loader could
+    /// read them; they state the column pairing of composite foreign keys.
+    pub ddl: Option<(DdlDialect, Vec<String>)>,
 }
 
 fn unavailable() -> Refusal {
@@ -187,6 +193,118 @@ fn type_pairing(
         _ => None,
     }
 }
+/// A foreign key as the information schema lists it: referencing schema,
+/// table, referencing columns and referenced columns.
+struct CatalogForeignKey {
+    schema: String,
+    table: String,
+    columns: Vec<String>,
+    parent: Vec<ColumnRef>,
+}
+/// Foreign-key clauses read from the database DDL, with the information-schema
+/// foreign keys an unnamed clause may be matched against.
+struct DdlKeys {
+    dialect: DdlDialect,
+    keys: Vec<DdlForeignKey>,
+    catalog: Vec<CatalogForeignKey>,
+}
+impl DdlKeys {
+    /// Whether `names` holds exactly the names of `stored`, once each.
+    fn same_set(&self, names: &[String], stored: &[String]) -> bool {
+        names.len() == stored.len()
+            && names.iter().enumerate().all(|(i, a)| {
+                names[..i].iter().all(|b| !self.dialect.same(a, b))
+                    && stored.iter().filter(|s| self.dialect.same(a, s)).count() == 1
+            })
+    }
+    fn same_table(&self, schema: &str, table: &str, other_schema: &str, other_table: &str) -> bool {
+        self.dialect.same(schema, other_schema) && self.dialect.same(table, other_table)
+    }
+    /// Whether a DDL clause names the same tables and column sets as an
+    /// information-schema foreign key (whose referenced columns must be
+    /// deduplicated and all in one table).
+    fn fits(&self, key: &DdlForeignKey, schema: &str, table: &str, columns: &[String], parent: &[ColumnRef]) -> bool {
+        let Some(first) = parent.first() else {
+            return false;
+        };
+        let parent_columns: Vec<String> = parent.iter().map(|c| c.column.clone()).collect();
+        parent.iter().all(|c| c.schema == first.schema && c.table == first.table)
+            && self.same_table(&key.schema, &key.table, schema, table)
+            && self.same_table(&key.parent_schema, &key.parent_table, &first.schema, &first.table)
+            && self.same_set(&key.columns, columns)
+            && self.same_set(&key.parent_columns, &parent_columns)
+    }
+}
+fn deduplicated(parent: &[ColumnRef]) -> Vec<ColumnRef> {
+    let mut parent = parent.to_vec();
+    parent.sort();
+    parent.dedup();
+    parent
+}
+/// The referenced column paired with each referencing column of a foreign
+/// key, read from the database DDL.
+///
+/// The clause is found by constraint name (which must appear at most once in
+/// the DDL, on the same referencing table), or, for an unnamed clause, when it
+/// is the only clause and the key the only information-schema foreign key with
+/// the same tables and column sets. It is accepted only when its column lists
+/// are exactly the information-schema columns on both sides and every pair's
+/// column types may be compared; columns are never paired by name. Returns the
+/// referenced columns in referencing-column order.
+fn ddl_pairing(
+    ddl: &DdlKeys,
+    relations: &[Relation],
+    child: &Relation,
+    name: &str,
+    columns: &[String],
+    parent: &[ColumnRef],
+) -> Option<Vec<ColumnRef>> {
+    let parent = deduplicated(parent);
+    let named: Vec<&DdlForeignKey> = ddl
+        .keys
+        .iter()
+        .filter(|k| k.name.as_deref().is_some_and(|n| ddl.dialect.same(n, name)))
+        .collect();
+    let key = match named.as_slice() {
+        [key] => *key,
+        [] => {
+            let fitting: Vec<&DdlForeignKey> = ddl
+                .keys
+                .iter()
+                .filter(|k| ddl.fits(k, &child.schema, &child.name, columns, &parent))
+                .collect();
+            let [key] = fitting.as_slice() else {
+                return None;
+            };
+            let catalog = ddl
+                .catalog
+                .iter()
+                .filter(|c| ddl.fits(key, &c.schema, &c.table, &c.columns, &deduplicated(&c.parent)))
+                .count();
+            if key.name.is_some() || catalog != 1 {
+                return None;
+            }
+            *key
+        }
+        _ => return None,
+    };
+    if !ddl.fits(key, &child.schema, &child.name, columns, &parent) {
+        return None;
+    }
+    let parent_relation = find(relations, &parent[0].schema, &parent[0].table)?;
+    columns
+        .iter()
+        .map(|column| {
+            let at = key.columns.iter().position(|c| ddl.dialect.same(c, column))?;
+            let referenced = parent
+                .iter()
+                .find(|p| ddl.dialect.same(&p.column, &key.parent_columns[at]))?;
+            let a = column_type(child, column).map(family)?;
+            let b = column_type(parent_relation, &referenced.column).map(family)?;
+            (a.is_none() || b.is_none() || a == b).then(|| referenced.clone())
+        })
+        .collect()
+}
 /// Whether an index row says the index is NULL-filtered. GoogleSQL reports a
 /// BOOL, the PostgreSQL dialect `YES`/`NO`; a missing or unknown value fails
 /// closed as not filtered (NULLs compare equal).
@@ -299,6 +417,31 @@ pub(crate) fn spanner_coverage(
                 column: cell(row, 4)?.to_owned(),
             });
     }
+    let ddl = rows.ddl.as_ref().map(|(dialect, statements)| DdlKeys {
+        dialect: *dialect,
+        keys: super::spanner_ddl::foreign_keys(statements, *dialect),
+        catalog: rows
+            .constraints
+            .iter()
+            .filter(|row| matches!(row.get(4).and_then(Option::as_deref), Some("FOREIGN KEY")))
+            .filter_map(|row| {
+                let key = (cell(row, 2).ok()?.to_owned(), cell(row, 3).ok()?.to_owned());
+                let (schema, table) = (cell(row, 0).ok()?, cell(row, 1).ok()?);
+                Some(CatalogForeignKey {
+                    schema: schema.to_owned(),
+                    table: table.to_owned(),
+                    columns: keys
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .filter(|(s, t, _, _)| s == schema && t == table)
+                        .map(|(_, _, _, c)| c.clone())
+                        .collect(),
+                    parent: usage.get(&key).cloned().unwrap_or_default(),
+                })
+            })
+            .collect(),
+    });
     for row in &rows.constraints {
         let Some(relation) = find(relations, cell(row, 0)?, cell(row, 1)?) else {
             continue;
@@ -346,10 +489,13 @@ pub(crate) fn spanner_coverage(
             "FOREIGN KEY" => {
                 let (columns, inexact) = or_all(own_keys(relation)?);
                 let mut parent: Vec<ColumnRef> = usage.get(&key).cloned().unwrap_or_default();
+                // The DDL states the pairing; without it, column types may prove it.
                 let pairing = if inexact {
                     None
                 } else {
-                    type_pairing(relations, relation, &columns, &parent)
+                    ddl.as_ref()
+                        .and_then(|ddl| ddl_pairing(ddl, relations, relation, name, &columns, &parent))
+                        .or_else(|| type_pairing(relations, relation, &columns, &parent))
                 };
                 if let Some(paired) = &pairing {
                     parent = paired.clone();
@@ -486,6 +632,7 @@ mod tests {
                 row(&["", "fk_key", "", "api_keys", "id", "NULL"]),
                 row(&["", "ck_amount", "", "coupons", "amount"]),
             ],
+            ddl: None,
         };
         let all = spanner_coverage(&relations, &rows).unwrap();
         assert_eq!(find_kind(&all, "api_keys", ConstraintKind::PrimaryKey)[0].columns, ["id"]);
@@ -598,6 +745,227 @@ mod tests {
             typed("invites", &[("id", ColumnType::Int8), ("holder", ColumnType::Text), ("account_ref", ColumnType::Int8)], &["id"]),
         ];
         assert!(!find_kind(&spanner_coverage(&relations, &rows).unwrap(), "invites", ConstraintKind::FkReferencing)[0].paired);
+    }
+    /// shops (shop_id, owner_id) and coupons (id, owner_ref, shop_ref), every
+    /// key column a STRING, so column types cannot pair the composite key.
+    fn string_shops() -> Vec<Relation> {
+        vec![
+            typed("shops", &[("shop_id", ColumnType::Text), ("owner_id", ColumnType::Text)], &["shop_id", "owner_id"]),
+            typed(
+                "coupons",
+                &[("id", ColumnType::Int8), ("owner_ref", ColumnType::Text), ("shop_ref", ColumnType::Varchar(Some(64)))],
+                &["id"],
+            ),
+        ]
+    }
+    /// Information-schema rows for a foreign key from coupons (owner_ref,
+    /// shop_ref) to shops: referencing columns in key order, referenced ones
+    /// unordered.
+    fn string_rows(name: &str, ddl: Option<&[&str]>) -> SpannerConstraintRows {
+        SpannerConstraintRows {
+            constraints: vec![row(&["", "coupons", "", name, "FOREIGN KEY", "NULL"])],
+            key_columns: vec![
+                row(&["", name, "", "coupons", "shop_ref", "2"]),
+                row(&["", name, "", "coupons", "owner_ref", "1"]),
+            ],
+            usage: vec![
+                row(&["", name, "", "shops", "shop_id"]),
+                row(&["", name, "", "shops", "owner_id"]),
+            ],
+            ddl: ddl.map(|statements| {
+                (DdlDialect::GoogleSql, statements.iter().map(|s| (*s).to_owned()).collect())
+            }),
+            ..Default::default()
+        }
+    }
+    const SHOPS: &str = "CREATE TABLE shops (shop_id STRING(MAX) NOT NULL, owner_id STRING(MAX) NOT NULL) PRIMARY KEY (shop_id, owner_id)";
+    #[test]
+    fn composite_foreign_keys_pair_from_the_database_ddl() {
+        let own = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let relations = string_shops();
+        // Without the DDL the all-STRING key stays unpaired, as before.
+        let all = spanner_coverage(&relations, &string_rows("FK_coupons_shop", None)).unwrap();
+        assert!(!find_kind(&all, "coupons", ConstraintKind::FkReferencing)[0].paired);
+        // Every order the DDL may list the columns in pairs by position, in
+        // referencing-column order; names are compared case-insensitively.
+        for (clause, expected) in [
+            (
+                "FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (owner_id, shop_id)",
+                [own("owner_ref", "owner_id"), own("shop_ref", "shop_id")],
+            ),
+            (
+                "FOREIGN KEY (shop_ref, owner_ref) REFERENCES shops (shop_id, owner_id)",
+                [own("owner_ref", "owner_id"), own("shop_ref", "shop_id")],
+            ),
+            (
+                "FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (shop_id, owner_id)",
+                [own("owner_ref", "shop_id"), own("shop_ref", "owner_id")],
+            ),
+            (
+                "FOREIGN KEY (Shop_Ref, OWNER_REF) REFERENCES SHOPS (Owner_Id, Shop_Id)",
+                [own("owner_ref", "shop_id"), own("shop_ref", "owner_id")],
+            ),
+        ] {
+            let create = format!(
+                "CREATE TABLE coupons (id INT64 NOT NULL, owner_ref STRING(MAX), shop_ref STRING(64), CONSTRAINT fk_coupons_shop {clause}) PRIMARY KEY (id)"
+            );
+            let alter = format!("ALTER TABLE coupons ADD CONSTRAINT FK_coupons_shop {clause} ON DELETE NO ACTION");
+            for ddl in [[SHOPS, create.as_str()], [SHOPS, alter.as_str()]] {
+                let all = spanner_coverage(&relations, &string_rows("FK_coupons_shop", Some(&ddl))).unwrap();
+                assert_eq!(pairs(&all, "coupons", ConstraintKind::FkReferencing), (true, expected.to_vec()), "{clause}");
+                let parent = pairs(&all, "shops", ConstraintKind::FkReferenced);
+                assert!(parent.0, "{clause}");
+                let flipped: Vec<_> = expected.iter().map(|(a, b)| own(b, a)).collect();
+                assert_eq!(parent.1, flipped, "{clause}");
+            }
+        }
+        // An unnamed clause is matched by its tables and column sets when it
+        // is the only one that fits and the key the only one it fits.
+        let unnamed = "ALTER TABLE coupons ADD FOREIGN KEY (shop_ref, owner_ref) REFERENCES shops (owner_id, shop_id)";
+        let all = spanner_coverage(&relations, &string_rows("FK_generated_1", Some(&[SHOPS, unnamed]))).unwrap();
+        assert_eq!(
+            pairs(&all, "coupons", ConstraintKind::FkReferencing),
+            (true, vec![own("owner_ref", "shop_id"), own("shop_ref", "owner_id")])
+        );
+    }
+    #[test]
+    fn ddl_pairings_that_disagree_or_are_ambiguous_are_ignored() {
+        let relations = string_shops();
+        let paired = |name: &str, ddl: &[&str]| {
+            find_kind(&spanner_coverage(&relations, &string_rows(name, Some(ddl))).unwrap(), "coupons", ConstraintKind::FkReferencing)[0]
+                .paired
+        };
+        let named = |clause: &str| format!("ALTER TABLE coupons ADD CONSTRAINT fk {clause}");
+        for ddl in [
+            // DDL unavailable or naming no such key.
+            vec![],
+            vec![named("FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (owner_id, shop_id)").replace("fk", "other")],
+            // Column sets, sizes or tables that disagree with the information schema.
+            vec![named("FOREIGN KEY (owner_ref, id) REFERENCES shops (owner_id, shop_id)")],
+            vec![named("FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (owner_id, owner_id)")],
+            vec![named("FOREIGN KEY (owner_ref, owner_ref) REFERENCES shops (owner_id, shop_id)")],
+            vec![named("FOREIGN KEY (owner_ref) REFERENCES shops (owner_id)")],
+            vec![named("FOREIGN KEY (owner_ref, shop_ref) REFERENCES stores (owner_id, shop_id)")],
+            vec![named("FOREIGN KEY (owner_ref, shop_ref) REFERENCES other.shops (owner_id, shop_id)")],
+            vec![named("FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (owner_id, shop_id)").replace("coupons", "vouchers")],
+            // The name twice, even on another table.
+            vec![
+                named("FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (owner_id, shop_id)"),
+                named("FOREIGN KEY (a, b) REFERENCES shops (owner_id, shop_id)").replace("coupons", "vouchers"),
+            ],
+            // A clause the parser cannot read.
+            vec![named("FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (owner_id, LOWER(shop_id))")],
+        ] {
+            assert!(!paired("fk", &ddl.iter().map(String::as_str).collect::<Vec<_>>()), "{ddl:?}");
+        }
+        // Two unnamed clauses, or a named clause under another name, fitting
+        // the same key: ambiguous.
+        let unnamed = "ALTER TABLE coupons ADD FOREIGN KEY (shop_ref, owner_ref) REFERENCES shops (owner_id, shop_id)";
+        let swapped = "ALTER TABLE coupons ADD FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (owner_id, shop_id)";
+        assert!(!paired("FK_generated_1", &[unnamed, swapped]));
+        assert!(!paired("FK_generated_1", &[&named("FOREIGN KEY (shop_ref, owner_ref) REFERENCES shops (owner_id, shop_id)")]));
+        // Two information-schema keys an unnamed clause fits: ambiguous.
+        let mut rows = string_rows("FK_generated_1", Some(&[unnamed]));
+        let twin = string_rows("FK_generated_2", None);
+        rows.constraints.extend(twin.constraints);
+        rows.key_columns.extend(twin.key_columns);
+        rows.usage.extend(twin.usage);
+        let all = spanner_coverage(&relations, &rows).unwrap();
+        assert!(find_kind(&all, "coupons", ConstraintKind::FkReferencing).iter().all(|c| !c.paired));
+    }
+    #[test]
+    fn duplicate_and_unreadable_ddl_clauses_do_not_resolve_ambiguity() {
+        let clause = "FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (owner_id, shop_id)";
+        let create = format!("CREATE TABLE coupons (CONSTRAINT fk {clause}) PRIMARY KEY (owner_ref)");
+        let alter = format!("ALTER TABLE coupons ADD CONSTRAINT fk {clause}");
+        let first_schema = format!("ALTER TABLE alpha.coupons ADD CONSTRAINT fk {clause}").replace("REFERENCES shops", "REFERENCES alpha.shops");
+        let second_schema = format!("ALTER TABLE beta.coupons ADD CONSTRAINT fk {clause}").replace("REFERENCES shops", "REFERENCES beta.shops");
+        let unreadable = "ALTER TABLE coupons ADD CONSTRAINT fk FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (owner_id, LOWER(shop_id))";
+        let unnamed = format!("ALTER TABLE coupons ADD {clause}");
+        for (ddl, twin, named_schemas) in [
+            (vec![create.as_str(), alter.as_str()], false, false),
+            (vec![first_schema.as_str(), second_schema.as_str()], false, true),
+            (vec![unreadable, unnamed.as_str()], true, false),
+        ] {
+            let mut relations = string_shops();
+            let mut rows = string_rows("fk", Some(&ddl));
+            if named_schemas {
+                for relation in &mut relations {
+                    relation.schema = "alpha".into();
+                }
+                rows.constraints[0][0] = Some("alpha".into());
+                rows.constraints[0][2] = Some("alpha".into());
+                for row in rows.key_columns.iter_mut().chain(&mut rows.usage) {
+                    row[0] = Some("alpha".into());
+                    row[2] = Some("alpha".into());
+                }
+                // The first clause alone fits; the second name makes it ambiguous.
+                let mut single = rows.clone();
+                single.ddl.as_mut().unwrap().1.truncate(1);
+                let all = spanner_coverage(&relations, &single).unwrap();
+                assert!(find_kind(&all, "coupons", ConstraintKind::FkReferencing)[0].paired);
+            }
+            if twin {
+                let other = string_rows("generated_fk", None);
+                rows.constraints.extend(other.constraints);
+                rows.key_columns.extend(other.key_columns);
+                rows.usage.extend(other.usage);
+            }
+            let all = spanner_coverage(&relations, &rows).unwrap();
+            let keys = find_kind(&all, "coupons", ConstraintKind::FkReferencing);
+            assert_eq!(keys.len(), if twin { 2 } else { 1 });
+            assert!(keys.iter().all(|key| !key.paired));
+        }
+    }
+    #[test]
+    fn ddl_pairings_must_match_column_types() {
+        // Spanner refuses a pairing of different types, so a DDL pairing that
+        // compares a STRING with an INT64 is a misread and is ignored, and
+        // the type pairing (the only one that fits) is used instead.
+        let relations = vec![
+            typed("shops", &[("shop_id", ColumnType::Int8), ("owner_id", ColumnType::Text)], &["shop_id", "owner_id"]),
+            typed("coupons", &[("id", ColumnType::Int8), ("owner_ref", ColumnType::Text), ("shop_ref", ColumnType::Int8)], &["id"]),
+        ];
+        let own = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let crossed = ["ALTER TABLE coupons ADD CONSTRAINT fk FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (shop_id, owner_id)"];
+        let all = spanner_coverage(&relations, &string_rows("fk", Some(&crossed))).unwrap();
+        assert_eq!(
+            pairs(&all, "coupons", ConstraintKind::FkReferencing),
+            (true, vec![own("owner_ref", "owner_id"), own("shop_ref", "shop_id")])
+        );
+        // All of one type except a crossed pair of different families: unpaired.
+        let relations = vec![
+            typed("shops", &[("shop_id", ColumnType::Text), ("owner_id", ColumnType::Text)], &["shop_id", "owner_id"]),
+            typed("coupons", &[("id", ColumnType::Int8), ("owner_ref", ColumnType::Text), ("shop_ref", ColumnType::Bool)], &["id"]),
+        ];
+        let all = spanner_coverage(&relations, &string_rows("fk", Some(&crossed))).unwrap();
+        assert!(!find_kind(&all, "coupons", ConstraintKind::FkReferencing)[0].paired);
+    }
+    #[test]
+    fn postgres_dialect_ddl_names_compare_exactly() {
+        let mut relations = string_shops();
+        for r in &mut relations {
+            r.schema = "public".into();
+        }
+        let rows = |ddl: &str| {
+            let mut rows = string_rows("coupons_shop_fkey", None);
+            for row in rows.constraints.iter_mut().chain(&mut rows.key_columns).chain(&mut rows.usage) {
+                for i in [0, 2] {
+                    if row.len() > 3 {
+                        row[i] = Some("public".into());
+                    }
+                }
+            }
+            rows.ddl = Some((DdlDialect::Postgres, vec![ddl.to_owned()]));
+            rows
+        };
+        let paired = |ddl: &str| {
+            find_kind(&spanner_coverage(&relations, &rows(ddl)).unwrap(), "coupons", ConstraintKind::FkReferencing)[0].paired
+        };
+        assert!(paired("ALTER TABLE coupons ADD CONSTRAINT coupons_shop_fkey FOREIGN KEY (Owner_Ref, shop_ref) REFERENCES public.shops (shop_id, owner_id)"));
+        assert!(paired("ALTER TABLE public.coupons ADD CONSTRAINT \"coupons_shop_fkey\" FOREIGN KEY (\"owner_ref\", shop_ref) REFERENCES shops (shop_id, owner_id)"));
+        assert!(!paired("ALTER TABLE coupons ADD CONSTRAINT \"Coupons_Shop_Fkey\" FOREIGN KEY (owner_ref, shop_ref) REFERENCES shops (shop_id, owner_id)"));
+        assert!(!paired("ALTER TABLE coupons ADD CONSTRAINT coupons_shop_fkey FOREIGN KEY (\"Owner_Ref\", shop_ref) REFERENCES shops (shop_id, owner_id)"));
     }
     #[test]
     fn null_filtering_maps_per_index_and_fails_closed() {

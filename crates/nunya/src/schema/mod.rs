@@ -8,6 +8,8 @@ pub mod constraints;
 pub mod generated;
 /// Pg.
 pub mod pg;
+/// Foreign-key pairing read from Spanner database DDL.
+pub(crate) mod spanner_ddl;
 /// Spanner gsql.
 pub mod spanner_gsql;
 /// Spanner pg.
