@@ -37,7 +37,7 @@ impl Drop for Rollback<'_> {
 }
 const SCHEMAS: &str = "SELECT nspname::text FROM pg_catalog.pg_namespace WHERE (cardinality($1::text[])>0 AND nspname=ANY($1)) OR (cardinality($1::text[])=0 AND nspname NOT IN ('pg_catalog','information_schema','pg_toast') AND nspname NOT LIKE 'pg_temp%' AND nspname NOT LIKE 'pg_toast_temp%') ORDER BY 1";
 const RELATIONS: &str = "SELECT c.oid,n.nspname::text,c.relname::text,c.relkind::text,CASE WHEN c.relkind IN ('v','m') THEN pg_catalog.pg_get_viewdef(c.oid,true) END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=ANY($1::text[]) ORDER BY 2,3";
-const COLUMNS: &str = "SELECT a.attname::text,pg_catalog.format_type(a.atttypid,a.atttypmod),t.typtype::text,CASE WHEN t.typelem<>0 AND t.typlen=-1 THEN pg_catalog.format_type(t.typelem,NULL) END,a.atttypmod,NOT a.attnotnull,CASE WHEN a.attgenerated<>'' THEN pg_catalog.pg_get_expr(d.adbin,d.adrelid) END,CASE WHEN a.attgenerated='' THEN pg_catalog.pg_get_expr(d.adbin,d.adrelid) END,et.typtype::text,a.attnum FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid LEFT JOIN pg_catalog.pg_type et ON et.oid=t.typelem LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=$1 AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum";
+const COLUMNS: &str = "SELECT a.attname::text,pg_catalog.format_type(a.atttypid,a.atttypmod),t.typtype::text,CASE WHEN t.typelem<>0 AND t.typlen=-1 THEN pg_catalog.format_type(t.typelem,NULL) END,a.atttypmod,NOT a.attnotnull,CASE WHEN a.attgenerated<>'' THEN pg_catalog.pg_get_expr(d.adbin,d.adrelid) END,CASE WHEN a.attgenerated='' THEN pg_catalog.pg_get_expr(d.adbin,d.adrelid) END,et.typtype::text,a.attnum,t.oid,t.typelem FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid LEFT JOIN pg_catalog.pg_type et ON et.oid=t.typelem LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=$1 AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum";
 const PRIMARY_KEY: &str = "SELECT a.attname::text FROM pg_catalog.pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum,ord) JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum WHERE i.indrelid=$1 AND i.indisprimary AND k.ord<=i.indnkeyatts ORDER BY k.ord";
 const DEPENDENTS: &str = "SELECT 'trigger'::text,tgname::text,oid FROM pg_catalog.pg_trigger WHERE tgrelid=$1 AND NOT tgisinternal UNION ALL SELECT 'rule',rulename::text,oid FROM pg_catalog.pg_rewrite WHERE ev_class=$1 AND rulename<>'_RETURN' UNION ALL SELECT 'policy',polname::text,oid FROM pg_catalog.pg_policy WHERE polrelid=$1 ORDER BY 1,2";
 // pg_policy has an AUTO dependency on its owning table even for USING (true).
@@ -98,7 +98,51 @@ const CONSTRAINTS: &str = constraints_query!("i.indnullsnotdistinct");
 const CONSTRAINTS_PRE15: &str = constraints_query!("false");
 // pg_index.indnullsnotdistinct exists from PostgreSQL 15.
 const HAS_NULLS_NOT_DISTINCT: &str = "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_index'::regclass AND attname='indnullsnotdistinct' AND NOT attisdropped)";
-const ROUTINES: &str = "SELECT p.proname::text FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=ANY($1::text[]) UNION SELECT o.oprname::text FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace n ON n.oid=o.oprnamespace WHERE n.nspname=ANY($1::text[]) ORDER BY 1";
+// The SQL lowerer conservatively refuses names that have user overloads. A
+// citext comparison is an audited exception: prove ownership by OID for the
+// type, operator AND implementation, and verify its signature and code entry
+// point. Do not exempt an entire extension or schema (both can contain user
+// overloads). Keep citext as Other below: this is not a text token codec.
+const ROUTINES: &str = r#"WITH citext_type AS (
+    SELECT t.oid, t.typnamespace, e.oid AS extension_oid
+    FROM pg_catalog.pg_extension e
+    JOIN pg_catalog.pg_type t ON t.typnamespace=e.extnamespace AND t.typname='citext' AND t.typtype='b'
+    JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_type'::regclass AND d.objid=t.oid
+        AND d.refclassid='pg_catalog.pg_extension'::regclass AND d.refobjid=e.oid AND d.deptype='e'
+    WHERE e.extname='citext'
+), citext_operators AS (
+    SELECT o.oid
+    FROM citext_type t
+    JOIN pg_catalog.pg_operator o ON o.oprnamespace=t.typnamespace AND o.oprleft=t.oid
+    JOIN pg_catalog.pg_proc p ON p.oid=o.oprcode AND p.pronamespace=t.typnamespace
+    JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+    JOIN (VALUES
+        ('=', 'citext_eq', 'c'), ('<>', 'citext_ne', 'c'),
+        ('<', 'citext_lt', 'c'), ('<=', 'citext_le', 'c'),
+        ('>', 'citext_gt', 'c'), ('>=', 'citext_ge', 'c'),
+        ('~', 'texticregexeq', 'internal'), ('~*', 'texticregexeq', 'internal'),
+        ('!~', 'texticregexne', 'internal'), ('!~*', 'texticregexne', 'internal'),
+        ('~~', 'texticlike', 'internal'), ('~~*', 'texticlike', 'internal'),
+        ('!~~', 'texticnlike', 'internal'), ('!~~*', 'texticnlike', 'internal')
+    ) expected(name, implementation, language) ON o.oprname=expected.name
+        AND p.proname=expected.implementation AND p.prosrc=expected.implementation AND l.lanname=expected.language
+    JOIN pg_catalog.pg_depend od ON od.classid='pg_catalog.pg_operator'::regclass AND od.objid=o.oid
+        AND od.refclassid='pg_catalog.pg_extension'::regclass AND od.refobjid=t.extension_oid AND od.deptype='e'
+    JOIN pg_catalog.pg_depend pd ON pd.classid='pg_catalog.pg_proc'::regclass AND pd.objid=p.oid
+        AND pd.refclassid='pg_catalog.pg_extension'::regclass AND pd.refobjid=t.extension_oid AND pd.deptype='e'
+    WHERE o.oprresult=16 AND p.prorettype=16 AND p.pronargs=2
+        AND p.proargtypes[0]=o.oprleft AND p.proargtypes[1]=o.oprright
+        AND p.proisstrict AND p.provolatile='i'
+        AND ((expected.language='c' AND p.probin='$libdir/citext' AND o.oprright=t.oid)
+            OR (expected.language='internal' AND p.probin IS NULL AND o.oprright IN (t.oid,25)))
+)
+SELECT p.proname::text FROM pg_catalog.pg_proc p
+JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=ANY($1::text[])
+UNION
+SELECT o.oprname::text FROM pg_catalog.pg_operator o
+JOIN pg_catalog.pg_namespace n ON n.oid=o.oprnamespace
+WHERE n.nspname=ANY($1::text[]) AND NOT EXISTS(SELECT 1 FROM citext_operators c WHERE c.oid=o.oid)
+ORDER BY 1"#;
 /// Capture a consistent snapshot; the supplied client must be idle and exclusively used.
 pub async fn load_pg_snapshot(
     client: &Client,
@@ -174,13 +218,20 @@ pub async fn load_pg_snapshot(
                         attnum: get::<i16>(&r, 9)?,
                     },
                 );
+                let element_name = get::<Option<String>>(&r, 3)?;
+                let element_oid = get::<u32>(&r, 11)?;
+                let element_kind = get::<Option<String>>(&r, 8)?
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('?');
                 columns.push(Column {
                     name: column_name,
-                    ty: map_pg_type_with_element(
+                    ty: map_pg_column_type(
+                        get(&r, 10)?,
                         &get::<String>(&r, 1)?,
                         typtype,
-                        get::<Option<String>>(&r, 3)?.as_deref(),
-                        get::<Option<String>>(&r, 8)?.and_then(|s| s.chars().next()),
+                        element_name
+                            .as_deref()
+                            .map(|name| (element_oid, name, element_kind)),
                         get(&r, 4)?,
                     ),
                     nullable: get(&r, 5)?,
@@ -455,6 +506,42 @@ fn generated_dependents(
         })
         .collect()
 }
+// Live PostgreSQL columns use catalog OIDs, never an unqualified display name,
+// to choose built-in codecs. In particular neither citext nor a domain over it
+// may acquire Text's case-sensitive token semantics. Domains keep their identity.
+fn map_pg_column_type(
+    oid: u32,
+    name: &str,
+    kind: char,
+    element: Option<(u32, &str, char)>,
+    typmod: i32,
+) -> ColumnType {
+    if kind != 'b' {
+        return map_pg_type(name, kind, None, typmod);
+    }
+    if let Some((oid, name, kind)) = element {
+        return ColumnType::Array(Box::new(map_pg_column_type(oid, name, kind, None, typmod)));
+    }
+    let builtin = match oid {
+        25 => "text",
+        1043 => "varchar",
+        1042 => "bpchar",
+        21 => "int2",
+        23 => "int4",
+        20 => "int8",
+        2950 => "uuid",
+        1082 => "date",
+        1114 => "timestamp",
+        1184 => "timestamptz",
+        16 => "bool",
+        1700 => "numeric",
+        17 => "bytea",
+        114 => "json",
+        3802 => "jsonb",
+        _ => return ColumnType::Other(name.into()),
+    };
+    map_pg_type(builtin, kind, None, typmod)
+}
 /// Map internal and formatted PostgreSQL type names, preserving unsupported types.
 pub fn map_pg_type(
     typname: &str,
@@ -514,6 +601,35 @@ fn map_pg_type_with_element(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn live_types_use_oid_identity_and_keep_unsupported_semantics() {
+        assert_eq!(
+            map_pg_column_type(25, "pg_catalog.text", 'b', None, -1),
+            ColumnType::Text
+        );
+        assert_eq!(
+            map_pg_column_type(1043, "pg_catalog.varchar(20)", 'b', None, 24),
+            ColumnType::Varchar(Some(20))
+        );
+        for name in ["citext", "other_schema.citext", "text"] {
+            assert_eq!(
+                map_pg_column_type(50_000, name, 'b', None, -1),
+                ColumnType::Other(name.into())
+            );
+        }
+        assert_eq!(
+            map_pg_column_type(50_001, "email_domain", 'd', None, -1),
+            ColumnType::Other("email_domain".into())
+        );
+        assert_eq!(
+            map_pg_column_type(1009, "text[]", 'b', Some((25, "pg_catalog.text", 'b')), -1),
+            ColumnType::Array(Box::new(ColumnType::Text))
+        );
+        assert_eq!(
+            map_pg_column_type(50_002, "citext[]", 'b', Some((50_000, "citext", 'b')), -1),
+            ColumnType::Array(Box::new(ColumnType::Other("citext".into())))
+        );
+    }
     /// Generic generated-column schema as the PostgreSQL loader records it,
     /// with reads taken from catalog dependency rows.
     type TestColumn<'a> = (&'a str, ColumnType, Option<&'a str>);
