@@ -75,3 +75,5 @@ mod housekeeping_live;
 mod first_run;
 #[path = "citext_live.rs"]
 mod citext_live;
+#[path = "scram_tls.rs"]
+mod scram_tls;

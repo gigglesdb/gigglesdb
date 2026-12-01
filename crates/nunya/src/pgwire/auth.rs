@@ -1,4 +1,5 @@
 //! Pure SCRAM-SHA-256 server authentication.
+//! No PLUS or channel binding: accept n/y fallback and bind the proof to that GS2 header.
 use crate::error::{NyCode, Refusal};
 use crate::token::SessionId;
 use data_encoding::BASE64;
@@ -127,6 +128,7 @@ impl fmt::Debug for ScramStep {
 enum State {
     Initial,
     Final {
+        gs2_header: &'static str,
         bare: String,
         first: String,
         nonce: String,
@@ -174,14 +176,23 @@ impl ScramServer {
         {
             return Err(denied());
         }
-        if data.starts_with(b"y,,") || data.starts_with(b"p=") {
+        if data.starts_with(b"p=") {
             return Err(unsupported());
         }
         if data.len() > 16_384 {
             return Err(denied());
         }
         let text = std::str::from_utf8(data).map_err(|_| denied())?;
-        let bare = text.strip_prefix("n,,").ok_or_else(denied)?;
+        // RFC 5802 section 6: y is valid when this server does not support
+        // channel binding. If PLUS support is added, y must instead fail to
+        // detect a stripped PLUS offer. Never treat p= as unbound fallback.
+        let (gs2_header, bare) = if let Some(bare) = text.strip_prefix("n,,") {
+            ("n,,", bare)
+        } else if let Some(bare) = text.strip_prefix("y,,") {
+            ("y,,", bare)
+        } else {
+            return Err(denied());
+        };
         let mut fields = bare.split(',');
         let user = fields
             .next()
@@ -205,6 +216,7 @@ impl ScramServer {
             verifier.iterations
         );
         self.state = State::Final {
+            gs2_header,
             bare: bare.into(),
             first: first.clone(),
             nonce,
@@ -213,7 +225,12 @@ impl ScramServer {
     }
     /// Validate client-final and produce the server signature once only.
     pub fn handle_final(&mut self, data: &[u8]) -> Result<ScramStep, Refusal> {
-        let State::Final { bare, first, nonce } = std::mem::replace(&mut self.state, State::Closed)
+        let State::Final {
+            gs2_header,
+            bare,
+            first,
+            nonce,
+        } = std::mem::replace(&mut self.state, State::Closed)
         else {
             return Err(denied());
         };
@@ -222,7 +239,10 @@ impl ScramServer {
         }
         let text = std::str::from_utf8(data).map_err(|_| denied())?;
         let mut fields = text.split(',');
-        if fields.next() != Some("c=biws") || fields.next() != Some(format!("r={nonce}").as_str()) {
+        let channel_binding = format!("c={}", BASE64.encode(gs2_header.as_bytes()));
+        if fields.next() != Some(channel_binding.as_str())
+            || fields.next() != Some(format!("r={nonce}").as_str())
+        {
             return Err(denied());
         }
         let proof = fields
@@ -333,6 +353,9 @@ mod tests {
         ScramServer::with_suffix(vec![verifier(password)], SUFFIX.into())
     }
     fn client_final(password: &str) -> (Vec<u8>, Vec<u8>) {
+        client_final_with_header(password, b"n,,")
+    }
+    fn client_final_with_header(password: &str, header: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let salt = BASE64.decode(b"W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
         let mut input = salt;
         input.extend_from_slice(&1u32.to_be_bytes());
@@ -344,7 +367,7 @@ mod tests {
                 *a ^= b;
             }
         }
-        let without = format!("c=biws,r=rOprNGfwEbeRWgbNEkqO{SUFFIX}");
+        let without = format!("c={},r=rOprNGfwEbeRWgbNEkqO{SUFFIX}", BASE64.encode(header));
         let auth = format!("n=user,r=rOprNGfwEbeRWgbNEkqO,{FIRST},{without}");
         let v = verifier(password);
         let mut proof = mac(&salted, b"Client Key");
@@ -383,7 +406,10 @@ mod tests {
             let (proof, server_final) = client_final(password);
             assert_eq!(
                 s.handle_final(&proof).unwrap(),
-                ScramStep::Done { server_final, matched: usize::from(password == "password-b") }
+                ScramStep::Done {
+                    server_final,
+                    matched: usize::from(password == "password-b")
+                }
             );
         }
     }
@@ -435,6 +461,76 @@ mod tests {
             }
         );
         assert_eq!(s.handle_final(FINAL).unwrap_err(), denied());
+    }
+    #[test]
+    fn binding_capable_client_falls_back_without_plus() {
+        assert_eq!(ScramServer::mechanisms(), vec!["SCRAM-SHA-256"]);
+        let mut s = server("pencil");
+        assert_eq!(
+            s.handle_initial("SCRAM-SHA-256", b"y,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+                .unwrap(),
+            ScramStep::Continue(FIRST.as_bytes().into())
+        );
+        let (proof, server_final) = client_final_with_header("pencil", b"y,,");
+        assert_eq!(
+            s.handle_final(&proof).unwrap(),
+            ScramStep::Done {
+                server_final,
+                matched: 0
+            }
+        );
+        assert_eq!(s.handle_final(&proof).unwrap_err(), denied());
+        assert_eq!(
+            s.handle_initial("SCRAM-SHA-256", INITIAL).unwrap_err(),
+            denied()
+        );
+    }
+    #[test]
+    fn fallback_failures_are_terminal() {
+        let (good, _) = client_final_with_header("pencil", b"y,,");
+        let (wrong_password, _) = client_final_with_header("wrong", b"y,,");
+        let good = String::from_utf8(good).unwrap();
+        for bad in [
+            wrong_password,
+            good.replace("r=rOpr", "r=wrong").into_bytes(),
+            good.replace("p=", "p=!").into_bytes(),
+        ] {
+            let mut s = server("pencil");
+            s.handle_initial("SCRAM-SHA-256", b"y,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+                .unwrap();
+            assert_eq!(s.handle_final(&bad).unwrap_err(), denied());
+            assert_eq!(s.handle_final(good.as_bytes()).unwrap_err(), denied());
+            assert_eq!(
+                s.handle_initial("SCRAM-SHA-256", INITIAL).unwrap_err(),
+                denied()
+            );
+        }
+    }
+    #[test]
+    fn final_header_must_match_initial_even_with_valid_proof() {
+        for (initial, final_header) in [
+            (INITIAL, b"y,,".as_slice()),
+            (
+                b"y,,n=user,r=rOprNGfwEbeRWgbNEkqO".as_slice(),
+                b"n,,".as_slice(),
+            ),
+            (
+                b"y,,n=user,r=rOprNGfwEbeRWgbNEkqO".as_slice(),
+                b"y,,extra".as_slice(),
+            ),
+            (INITIAL, b"p=tls-server-end-point,,binding".as_slice()),
+        ] {
+            let mut s = server("pencil");
+            s.handle_initial("SCRAM-SHA-256", initial).unwrap();
+            // A correctly signed proof for a different header must still fail.
+            let (proof, _) = client_final_with_header("pencil", final_header);
+            assert_eq!(s.handle_final(&proof).unwrap_err(), denied());
+            assert_eq!(s.handle_final(FINAL).unwrap_err(), denied());
+            assert_eq!(
+                s.handle_initial("SCRAM-SHA-256", INITIAL).unwrap_err(),
+                denied()
+            );
+        }
     }
     #[test]
     fn wrong_password_and_failed_exchange_cannot_retry() {
@@ -509,6 +605,8 @@ mod tests {
             b"n,,n=a=XX,r=x",
             b"n,,n=user,r=a\0",
             b"n,,n=user,r=\xff",
+            b"y,a=user,n=user,r=x",
+            b"y,,n=user,r=",
         ] {
             let mut s = server("pencil");
             assert_eq!(
@@ -521,8 +619,8 @@ mod tests {
             );
         }
         for input in [
-            b"y,,n=user,r=x".as_slice(),
-            b"p=tls-server-end-point,,n=user,r=x",
+            b"p=tls-server-end-point,,n=user,r=x".as_slice(),
+            b"p=tls-exporter,,n=user,r=x",
         ] {
             let mut s = server("pencil");
             assert_eq!(
@@ -530,7 +628,18 @@ mod tests {
                 unsupported()
             );
             assert_eq!(s.handle_final(FINAL).unwrap_err(), denied());
+            assert_eq!(
+                s.handle_initial("SCRAM-SHA-256", INITIAL).unwrap_err(),
+                denied()
+            );
         }
+        let mut s = server("pencil");
+        assert_eq!(
+            s.handle_initial("SCRAM-SHA-256-PLUS", b"p=tls-server-end-point,,n=user,r=x")
+                .unwrap_err(),
+            denied()
+        );
+        assert_eq!(s.handle_final(FINAL).unwrap_err(), denied());
         let mut s = server("pencil");
         assert_eq!(s.handle_initial("OTHER", INITIAL).unwrap_err(), denied());
         let mut s = server("pencil");
