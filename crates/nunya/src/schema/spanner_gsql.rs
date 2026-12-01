@@ -20,6 +20,12 @@ const COLUMNS: &str = "SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,ORDINAL_POSITI
 const PRIMARY_KEY: &str = "SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,ORDINAL_POSITION FROM INFORMATION_SCHEMA.INDEX_COLUMNS WHERE INDEX_TYPE = 'PRIMARY_KEY' AND TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS') ORDER BY TABLE_SCHEMA,TABLE_NAME,ORDINAL_POSITION";
 const VIEWS: &str = "SELECT TABLE_SCHEMA,TABLE_NAME,VIEW_DEFINITION FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
 const STREAMS: &str = "SELECT CHANGE_STREAM_NAME,TABLE_SCHEMA,TABLE_NAME FROM INFORMATION_SCHEMA.CHANGE_STREAM_TABLES";
+// Key columns of unique secondary indexes (STORING columns have no ordinal).
+const UNIQUE_INDEXES: &str = "SELECT ic.TABLE_SCHEMA,ic.TABLE_NAME,ic.INDEX_NAME,ic.COLUMN_NAME,ic.ORDINAL_POSITION,i.IS_NULL_FILTERED FROM INFORMATION_SCHEMA.INDEX_COLUMNS ic JOIN INFORMATION_SCHEMA.INDEXES i ON i.TABLE_SCHEMA=ic.TABLE_SCHEMA AND i.TABLE_NAME=ic.TABLE_NAME AND i.INDEX_NAME=ic.INDEX_NAME WHERE i.IS_UNIQUE AND i.INDEX_TYPE<>'PRIMARY_KEY' AND ic.ORDINAL_POSITION IS NOT NULL AND ic.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
+const CONSTRAINTS: &str = "SELECT tc.TABLE_SCHEMA,tc.TABLE_NAME,tc.CONSTRAINT_SCHEMA,tc.CONSTRAINT_NAME,tc.CONSTRAINT_TYPE,cc.CHECK_CLAUSE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc LEFT JOIN INFORMATION_SCHEMA.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
+const KEY_COLUMNS: &str = "SELECT CONSTRAINT_SCHEMA,CONSTRAINT_NAME,TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,ORDINAL_POSITION FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
+// For a foreign key these are the referenced columns; for a check, the columns it reads.
+const USAGE: &str = "SELECT CONSTRAINT_SCHEMA,CONSTRAINT_NAME,TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME FROM INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE WHERE TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA','SPANNER_SYS')";
 fn unavailable() -> Refusal {
     Refusal::new(NyCode::SchemaStale, "catalog snapshot unavailable")
 }
@@ -213,9 +219,18 @@ pub async fn load_gsql_snapshot(
             }
         }
     }
+    // Constraint coverage is required: a write guard without it would miss guess oracles.
+    let rows = super::constraints::SpannerConstraintRows {
+        unique_index_columns: runner.query(UNIQUE_INDEXES).await.map_err(|_| unavailable())?,
+        constraints: runner.query(CONSTRAINTS).await.map_err(|_| unavailable())?,
+        key_columns: runner.query(KEY_COLUMNS).await.map_err(|_| unavailable())?,
+        usage: runner.query(USAGE).await.map_err(|_| unavailable())?,
+    };
+    let constraints = super::constraints::spanner_coverage(&relations, &rows)?;
     Ok(
         Snapshot::new(relations, dependents, vec![String::new()], now_unix_ms)
-            .with_column_ids(column_ids),
+            .with_column_ids(column_ids)
+            .with_constraints(constraints),
     )
 }
 /// Map GoogleSQL types, retaining unsupported names for fail-closed validation.
@@ -255,6 +270,7 @@ pub fn map_spanner_type(t: &str) -> ColumnType {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::schema::ConstraintKind;
     struct Fake {
         fail: Option<&'static str>,
     }
@@ -319,6 +335,13 @@ pub(crate) mod tests {
                     PRIMARY_KEY => vec![row(&["", "Users", "Email", "1"])],
                     VIEWS => vec![row(&["", "Names", "SELECT Email FROM USERS"])],
                     STREAMS => vec![row(&["audit", "", "Users"])],
+                    UNIQUE_INDEXES => vec![row(&["", "Users", "ByGenerated", "Generated", "1", "false"])],
+                    CONSTRAINTS => vec![
+                        row(&["", "Users", "", "CK_IS_NOT_NULL_Users_Email", "CHECK", "Email IS NOT NULL"]),
+                        row(&["", "Users", "", "PositiveGenerated", "CHECK", "Generated > 0"]),
+                    ],
+                    KEY_COLUMNS => vec![],
+                    USAGE => vec![row(&["", "PositiveGenerated", "", "Users", "Generated"])],
                     _ => return Err(unavailable()),
                 })
             })
@@ -390,7 +413,13 @@ pub(crate) mod tests {
             .len(),
             2
         );
-        for sql in [TABLES, COLUMNS, PRIMARY_KEY, VIEWS] {
+        let kinds: Vec<_> = s.constraints.iter().map(|c| (c.kind, c.name.as_str(), c.columns.clone(), c.nulls_equal)).collect();
+        assert_eq!(kinds, [
+            (ConstraintKind::PrimaryKey, "PRIMARY_KEY", vec!["Email".to_owned()], false),
+            (ConstraintKind::Unique, "ByGenerated", vec!["Generated".to_owned()], true),
+            (ConstraintKind::Check, "PositiveGenerated", vec!["Generated".to_owned()], false),
+        ]);
+        for sql in [TABLES, COLUMNS, PRIMARY_KEY, VIEWS, UNIQUE_INDEXES, CONSTRAINTS, KEY_COLUMNS, USAGE] {
             assert_eq!(
                 load_gsql_snapshot(&Fake { fail: Some(sql) }, 0)
                     .await

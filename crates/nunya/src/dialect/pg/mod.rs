@@ -42,6 +42,8 @@ fn empty(span: Span) -> ResolvedStatement {
         outputs: vec![],
         uses: vec![],
         writes: vec![],
+        deletes_from: None,
+        omits: vec![],
         param_count: 0,
         plain_params: vec![],
         source_span: span,

@@ -66,7 +66,7 @@ impl Catalog {
                         Some(*ty), Some(generated), *expression, None]
                 })
                 .collect()
-        } else if sql.contains("INDEX_COLUMNS") {
+        } else if sql.contains("INDEX_TYPE = 'PRIMARY_KEY'") {
             ["coupons", "events", "people"]
                 .map(|t| vec![Some(""), Some(t), Some("id"), Some("1")])
                 .into()

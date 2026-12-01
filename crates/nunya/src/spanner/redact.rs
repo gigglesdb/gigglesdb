@@ -29,14 +29,14 @@ pub fn redact_status(code: Code) -> Status {
 }
 /// Map a Nunya refusal to its fixed public gRPC status.
 pub fn nunya_status(code: NyCode) -> Status {
-    gateway_status(code, code.message())
+    gateway_status(code, code.message(), Refusal::new(code, code.message()))
 }
 
 pub(super) fn nunya_refusal(error: &Refusal) -> Status {
-    gateway_status(error.code, error.message())
+    gateway_status(error.code, error.message(), error.public())
 }
 
-fn gateway_status(code: NyCode, message: &'static str) -> Status {
+fn gateway_status(code: NyCode, message: &str, source: Refusal) -> Status {
     let grpc = match code {
         NyCode::ServingUnavailable => Code::Unavailable,
         NyCode::SessionEnded => Code::PermissionDenied,
@@ -52,12 +52,22 @@ fn gateway_status(code: NyCode, message: &'static str) -> Status {
         | NyCode::ProtocolNotAllowed => Code::PermissionDenied,
     };
     let mut status = Status::new(grpc, format!("{}: {message}", code.sqlstate()));
-    status.set_source(Arc::new(Refusal::new(code, message)));
+    status.set_source(Arc::new(source));
     status
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refusal_detail_is_the_public_message_and_source() {
+        let refusal = Refusal::with_detail(NyCode::MaskedExpression, "internal", "column t.c is covered".into());
+        let status = nunya_refusal(&refusal);
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert_eq!(status.message(), "NY005: column t.c is covered");
+        let source = std::error::Error::source(&status).and_then(|s| s.downcast_ref::<Refusal>()).unwrap();
+        assert_eq!(source.code, NyCode::MaskedExpression);
+        assert_eq!(source.detail.as_deref(), Some("column t.c is covered"));
+    }
     #[test]
     fn redacts() {
         for n in 0..=16 {

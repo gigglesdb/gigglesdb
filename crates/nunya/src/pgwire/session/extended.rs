@@ -165,7 +165,7 @@ impl Session {
             statements.push(ResolvedStatement {
                 canonical_sql: None,
                 kind: StatementKind::SessionNoop { tag: "" },
-                outputs: vec![], uses: vec![], writes: vec![], param_count: 0,
+                outputs: vec![], uses: vec![], writes: vec![], deletes_from: None, omits: vec![], param_count: 0,
                 plain_params: vec![], source_span: ir::Span { start: 0, end: sql.len() },
             });
         }

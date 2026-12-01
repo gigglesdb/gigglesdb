@@ -19,6 +19,12 @@ const STREAMS: &str =
     "SELECT change_stream_name,CAST(\"all\" AS text) FROM information_schema.change_streams";
 const STREAM_TABLES: &str = "SELECT change_stream_name,table_schema,table_name FROM information_schema.change_stream_tables";
 const STREAM_COLUMNS: &str = "SELECT change_stream_name,table_schema,table_name FROM information_schema.change_stream_columns";
+// Constraint views are read unfiltered so foreign keys into other schemas keep
+// their referenced columns; rows for uncaptured relations are skipped.
+const UNIQUE_INDEXES: &str = "SELECT ic.table_schema,ic.table_name,ic.index_name,ic.column_name,CAST(ic.ordinal_position AS text),i.is_null_filtered FROM information_schema.index_columns ic JOIN information_schema.indexes i ON i.table_schema=ic.table_schema AND i.table_name=ic.table_name AND i.index_name=ic.index_name WHERE i.is_unique='YES' AND i.index_type<>'PRIMARY_KEY' AND ic.ordinal_position IS NOT NULL AND ic.table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
+const CONSTRAINTS: &str = "SELECT tc.table_schema,tc.table_name,tc.constraint_schema,tc.constraint_name,tc.constraint_type,cc.check_clause FROM information_schema.table_constraints tc LEFT JOIN information_schema.check_constraints cc ON cc.constraint_schema=tc.constraint_schema AND cc.constraint_name=tc.constraint_name WHERE tc.table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
+const KEY_COLUMNS: &str = "SELECT constraint_schema,constraint_name,table_schema,table_name,column_name,CAST(ordinal_position AS text) FROM information_schema.key_column_usage WHERE table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
+const USAGE: &str = "SELECT constraint_schema,constraint_name,table_schema,table_name,column_name FROM information_schema.constraint_column_usage WHERE table_schema NOT IN ('information_schema','pg_catalog','spanner_sys')";
 
 fn unavailable() -> Refusal {
     Refusal::new(NyCode::SchemaStale, "catalog snapshot unavailable")
@@ -207,6 +213,14 @@ where
             relations[index].primary_key.push(required(&row, 2)?.into());
         }
     }
+    // Constraint coverage is required: a write guard without it would miss guess oracles.
+    let constraint_rows = super::constraints::SpannerConstraintRows {
+        unique_index_columns: query(UNIQUE_INDEXES, false).await?,
+        constraints: query(CONSTRAINTS, false).await?,
+        key_columns: query(KEY_COLUMNS, false).await?,
+        usage: query(USAGE, false).await?,
+    };
+    let constraints = super::constraints::spanner_coverage(&relations, &constraint_rows)?;
     let mut dependents = Vec::new();
     for relation in &relations {
         if relation.kind == RelationKind::View && relation.view_definition.is_none() {
@@ -290,6 +304,7 @@ where
     Ok(
         Snapshot::new(relations, dependents, search_path.to_vec(), now_unix_ms)
             .with_column_ids(column_ids)
+            .with_constraints(constraints)
             .with_captured_schemas(captured_schemas),
     )
 }
@@ -339,6 +354,7 @@ pub fn map_spanner_pg_type(spanner_type: &str) -> ColumnType {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::schema::{ConstraintCoverage, ConstraintKind};
     fn cells<const N: usize>(cells: [Option<&str>; N]) -> CatalogRow {
         cells.map(|cell| cell.map(str::to_owned)).into()
     }
@@ -379,7 +395,8 @@ pub(crate) mod tests {
                             None,
                         ),
                     ]),
-                    VIEWS | PRIMARY_KEY | STREAM_CATALOGS => Ok(vec![]),
+                    VIEWS | PRIMARY_KEY | STREAM_CATALOGS | UNIQUE_INDEXES | CONSTRAINTS
+                    | KEY_COLUMNS | USAGE => Ok(vec![]),
                     _ => panic!("unexpected catalog query"),
                 }
             },
@@ -469,6 +486,7 @@ pub(crate) mod tests {
                     STREAMS => vec![text(["audit", "false"])],
                     STREAM_TABLES => vec![text(["audit", "public", "items"])],
                     STREAM_COLUMNS => vec![text(["audit", "public", "items"])],
+                    UNIQUE_INDEXES | CONSTRAINTS | KEY_COLUMNS | USAGE => vec![],
                     _ => panic!("unexpected catalog query"),
                 })
             },
@@ -485,6 +503,10 @@ pub(crate) mod tests {
                 (COLUMNS, true),
                 (VIEWS, true),
                 (PRIMARY_KEY, true),
+                (UNIQUE_INDEXES, false),
+                (CONSTRAINTS, false),
+                (KEY_COLUMNS, false),
+                (USAGE, false),
                 (STREAM_CATALOGS, false),
                 (STREAMS, false),
                 (STREAM_TABLES, false),
@@ -605,8 +627,22 @@ pub(crate) mod tests {
             )
         })
         .collect();
+        let primary_key = |schema: &str, columns: &[&str], nullable: bool| ConstraintCoverage {
+            schema: schema.into(),
+            table: "items".into(),
+            kind: ConstraintKind::PrimaryKey,
+            name: "PRIMARY_KEY".into(),
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            other: vec![],
+            inexact: false,
+            nulls_equal: nullable,
+        };
         let expected = Snapshot::new(expected_relations, expected_dependents, search_path, 123)
             .with_column_ids(expected_ids)
+            .with_constraints(vec![
+                primary_key("archive", &["id"], true),
+                primary_key("public", &["derived", "id"], false),
+            ])
             .with_captured_schemas(vec!["archive".into(), "public".into()]);
         assert_eq!(snapshot.fingerprint, expected.fingerprint);
         assert_eq!(snapshot, expected);
@@ -635,6 +671,104 @@ pub(crate) mod tests {
             .unwrap_err();
             assert_eq!(error.code, NyCode::SchemaStale);
         }
+    }
+
+    #[tokio::test]
+    async fn constraint_views_map_rows_and_fail_closed() {
+        let catalog = |fail: Option<&'static str>| {
+            move |sql: &'static str, _| async move {
+                if Some(sql) == fail {
+                    return Err(unavailable());
+                }
+                Ok(match sql {
+                    SCHEMAS => vec![text(["public"])],
+                    TABLES => ["api_keys", "grants"]
+                        .map(|t| text(["public", t, "BASE TABLE"]))
+                        .into(),
+                    COLUMNS => [("api_keys", "id"), ("api_keys", "secret"), ("grants", "id"), ("grants", "key_id")]
+                        .map(|(t, c)| column(["public", t, c, "bigint", "NO", "NEVER"], None, None))
+                        .into(),
+                    PRIMARY_KEY => vec![text(["public", "api_keys", "id"])],
+                    UNIQUE_INDEXES => vec![
+                        text(["public", "api_keys", "by_secret", "secret", "1", "NO"]),
+                        text(["public", "api_keys", "by_secret_filtered", "secret", "1", "YES"]),
+                    ],
+                    CONSTRAINTS => vec![
+                        cells([Some("public"), Some("grants"), Some("public"), Some("fk_key"), Some("FOREIGN KEY"), None]),
+                        text(["public", "grants", "public", "ck_key", "CHECK", "key_id > 0"]),
+                    ],
+                    KEY_COLUMNS => vec![text(["public", "fk_key", "public", "grants", "key_id", "1"])],
+                    USAGE => vec![
+                        text(["public", "fk_key", "public", "api_keys", "id"]),
+                        text(["public", "ck_key", "public", "grants", "key_id"]),
+                    ],
+                    _ => vec![],
+                })
+            }
+        };
+        let snapshot = load_snapshot(catalog(None), &[], 0).await.unwrap();
+        let found: Vec<_> = snapshot
+            .constraints
+            .iter()
+            .map(|c| (c.table.as_str(), c.kind, c.name.as_str(), c.columns.join(","), c.other.len(), c.nulls_equal))
+            .collect();
+        assert_eq!(found, [
+            ("api_keys", ConstraintKind::PrimaryKey, "PRIMARY_KEY", "id".to_owned(), 0, false),
+            ("api_keys", ConstraintKind::Unique, "by_secret", "secret".to_owned(), 0, true),
+            ("api_keys", ConstraintKind::Unique, "by_secret_filtered", "secret".to_owned(), 0, false),
+            ("api_keys", ConstraintKind::FkReferenced, "fk_key", "id".to_owned(), 1, false),
+            ("grants", ConstraintKind::FkReferencing, "fk_key", "key_id".to_owned(), 1, false),
+            ("grants", ConstraintKind::Check, "ck_key", "key_id".to_owned(), 0, false),
+        ]);
+        for sql in [UNIQUE_INDEXES, CONSTRAINTS, KEY_COLUMNS, USAGE] {
+            assert_eq!(
+                load_snapshot(catalog(Some(sql)), &[], 0).await.unwrap_err().code,
+                NyCode::SchemaStale
+            );
+        }
+        // The spanner-pg route lowers through the PostgreSQL dialect: a chosen
+        // value into the masked unique column, or into a child referencing it
+        // through a foreign key, is refused before upstream.
+        use crate::{dialect::{Lowering, pg::PgLowering}, policy::{Policy, ReadLogSink, Treatment}};
+        let mut policy = Policy {
+            retired_domains: Default::default(),
+            json_filters: Default::default(),
+            columns: Default::default(),
+            domains: Default::default(),
+            snapshot_max_age_ms: 0,
+            readlog: ReadLogSink::Stdout,
+        };
+        for (table, column) in [("api_keys", "id"), ("grants", "id"), ("grants", "key_id")] {
+            policy.columns.insert(ColumnRef { schema: "public".into(), table: table.into(), column: column.into() }, Treatment::Show);
+        }
+        policy.columns.insert(
+            ColumnRef { schema: "public".into(), table: "api_keys".into(), column: "secret".into() },
+            Treatment::Masked { placeholder: None },
+        );
+        let snapshot = Snapshot { search_path: vec!["public".into()], ..snapshot };
+        let run = |policy: &Policy, sql: &str| {
+            let statement = PgLowering.lower(sql, &snapshot, policy, &[]).unwrap().remove(0);
+            crate::ir::check::check(&statement, policy, &snapshot)
+        };
+        assert_eq!(
+            run(&policy, "INSERT INTO api_keys (id, secret) VALUES ($1, $2)").unwrap_err().code,
+            NyCode::MaskedExpression
+        );
+        // by_secret is not NULL-filtered, so a NULL is compared with stored NULLs.
+        assert_eq!(
+            run(&policy, "INSERT INTO api_keys (id, secret) VALUES ($1, NULL)").unwrap_err().code,
+            NyCode::MaskedExpression
+        );
+        assert!(run(&policy, "INSERT INTO grants (id, key_id) VALUES (1, 2)").is_ok(), "the parent key is plain");
+        policy.columns.insert(
+            ColumnRef { schema: "public".into(), table: "api_keys".into(), column: "id".into() },
+            Treatment::Masked { placeholder: None },
+        );
+        assert_eq!(
+            run(&policy, "INSERT INTO grants (id, key_id) VALUES (1, 2)").unwrap_err().code,
+            NyCode::MaskedExpression,
+            "the referenced key is masked"
+        );
     }
 
     /// Load the generic generated-column schema through the spanner-pg loader.

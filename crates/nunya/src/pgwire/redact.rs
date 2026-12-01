@@ -58,7 +58,7 @@ pub(super) fn nunya_refusal(error: &Refusal) -> Vec<(u8, String)> {
     gateway_error(error.code, error.message())
 }
 
-fn gateway_error(code: NyCode, message: &'static str) -> Vec<(u8, String)> {
+fn gateway_error(code: NyCode, message: &str) -> Vec<(u8, String)> {
     vec![
         (b'S', "ERROR".into()),
         (b'V', "ERROR".into()),
@@ -69,6 +69,13 @@ fn gateway_error(code: NyCode, message: &'static str) -> Vec<(u8, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refusal_detail_is_the_message_field() {
+        let refusal = Refusal::with_detail(NyCode::TokenOutsideDomain, "internal", "column t.c is covered".into());
+        let fields = nunya_refusal(&refusal);
+        assert!(fields.contains(&(b'C', "NY001".into())));
+        assert!(fields.contains(&(b'M', "column t.c is covered".into())));
+    }
     #[test]
     fn strips_details() {
         let out = redact_error(&[

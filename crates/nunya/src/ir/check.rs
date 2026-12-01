@@ -3,9 +3,9 @@ use super::*;
 use crate::{
     error::Refusal,
     policy::{Policy, TokenizeSetting, Treatment},
-    schema::Snapshot,
+    schema::{ConstraintCoverage, Snapshot},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 fn refusal(code: NyCode) -> Refusal {
     Refusal::new(code, "resolved statement violates policy")
 }
@@ -72,6 +72,423 @@ fn blind(
         | ValueSource::Null => return Err(refusal(NyCode::BlindOperation)),
     }
     Ok(())
+}
+/// What a write stores in its column, as far as constraint checks are concerned.
+enum Written<'a> {
+    /// NULL, or DEFAULT (lowered as NULL): nothing the caller chose.
+    Nothing,
+    /// A token (or same-domain blind value) of the column's domain.
+    Token(&'a DomainName),
+    /// Any other value, including every computed expression.
+    Chosen,
+}
+fn written(write: &WriteTarget) -> Written<'_> {
+    match (&write.label, &write.value) {
+        (_, ValueSource::Null) => Written::Nothing,
+        (Label::Blind(domain), ValueSource::Param(_) | ValueSource::Literal { .. }) => {
+            Written::Token(domain)
+        }
+        (
+            Label::Blind(domain),
+            ValueSource::Column {
+                label: Label::Blind(other),
+                ..
+            }
+            | ValueSource::JsonLeaf(other),
+        ) if domain == other => Written::Token(domain),
+        _ => Written::Chosen,
+    }
+}
+/// Policy protection of a column a constraint compares; unlisted is masked.
+#[derive(PartialEq)]
+enum Protection<'a> {
+    Plain,
+    Blind(&'a DomainName),
+    Masked,
+}
+fn protection<'a>(policy: &'a Policy, column: &ColumnRef) -> Protection<'a> {
+    if policy.json_filter(column).is_some() {
+        return Protection::Masked;
+    }
+    match policy.treatment(column) {
+        Some(Treatment::Show) => Protection::Plain,
+        Some(Treatment::Blind { domain }) => Protection::Blind(domain),
+        Some(Treatment::Masked { .. }) | None => Protection::Masked,
+    }
+}
+fn column_name(c: &ColumnRef) -> String {
+    format!("{}.{}", c.table, c.column)
+}
+/// A constraint as the guards judge it: every generated column it involves
+/// stands for the columns that column reads, transitively (or every column of
+/// its table when its reads are unknown), so writing a source column counts
+/// as writing into the constraint.
+struct Coverage<'a> {
+    constraint: &'a ConstraintCoverage,
+    /// The constraint's own columns, then the sources of its generated ones.
+    columns: Vec<ColumnRef>,
+    /// The other side of a foreign key, expanded the same way.
+    other: Vec<ColumnRef>,
+    /// For a column covered only through a generated column, that column.
+    via: BTreeMap<ColumnRef, ColumnRef>,
+}
+impl Coverage<'_> {
+    fn covers(&self, column: &ColumnRef) -> bool {
+        self.columns.contains(column)
+    }
+    fn involved(&self) -> impl Iterator<Item = &ColumnRef> {
+        self.columns.iter().chain(&self.other)
+    }
+    /// The written column as messages name it, with the generated column
+    /// through which the constraint covers it.
+    fn subject(&self, column: &ColumnRef) -> String {
+        match self.via.get(column) {
+            Some(generated) => format!(
+                "{} (read by generated column {})",
+                column_name(column),
+                column_name(generated)
+            ),
+            None => column_name(column),
+        }
+    }
+}
+/// Every constraint of the snapshot with its generated columns expanded.
+fn coverages(snapshot: &Snapshot) -> Vec<Coverage<'_>> {
+    let any_generated = snapshot
+        .relations
+        .iter()
+        .any(|r| r.columns.iter().any(|c| c.generated.is_some()));
+    let closure = if any_generated {
+        snapshot.generated_closure()
+    } else {
+        BTreeMap::new()
+    };
+    let expand = |columns: Vec<ColumnRef>, via: &mut BTreeMap<ColumnRef, ColumnRef>| {
+        let mut seen: BTreeSet<ColumnRef> = columns.iter().cloned().collect();
+        let mut out = columns.clone();
+        for column in &columns {
+            for source in closure.get(column).into_iter().flatten() {
+                if seen.insert(source.clone()) {
+                    out.push(source.clone());
+                    via.insert(source.clone(), column.clone());
+                }
+            }
+        }
+        out
+    };
+    snapshot
+        .constraints
+        .iter()
+        .map(|constraint| {
+            let mut via = BTreeMap::new();
+            let columns = expand(constraint.column_refs().collect(), &mut via);
+            let other = expand(constraint.other.clone(), &mut BTreeMap::new());
+            Coverage {
+                constraint,
+                columns,
+                other,
+                via,
+            }
+        })
+        .collect()
+}
+fn masked_refusal(write: &ColumnRef, coverage: &Coverage, masked: Option<&ColumnRef>) -> Refusal {
+    let constraint = coverage.constraint;
+    let over = match masked {
+        Some(masked) => format!("over masked column {}", column_name(masked)),
+        None => "whose referenced columns are unknown".into(),
+    };
+    Refusal::with_detail(
+        NyCode::MaskedExpression,
+        "constraint guess oracle",
+        format!(
+            "column {} is covered by {} constraint {} {over}; a chosen value would confirm guesses of stored values",
+            coverage.subject(write),
+            constraint.kind.word(),
+            constraint.name,
+        ),
+    )
+}
+/// Whether a primary key or unique constraint compares NULLs as equal values,
+/// so a stored NULL conflicts with a written one.
+fn null_equal(constraint: &ConstraintCoverage) -> bool {
+    constraint.nulls_equal
+        && matches!(
+            constraint.kind,
+            crate::schema::ConstraintKind::PrimaryKey | crate::schema::ConstraintKind::Unique
+        )
+}
+/// Refuse NULL, DEFAULT or an omitted value in a column of a NULL-equal key
+/// or unique constraint over a masked column: whether it conflicts confirms
+/// which stored masked values are NULL, which masking otherwise hides.
+fn null_guard(column: &ColumnRef, coverage: &Coverage, policy: &Policy) -> Result<(), Refusal> {
+    let constraint = coverage.constraint;
+    if !null_equal(constraint) {
+        return Ok(());
+    }
+    let Some(masked) = coverage
+        .columns
+        .iter()
+        .find(|c| protection(policy, c) == Protection::Masked)
+    else {
+        return Ok(());
+    };
+    Err(Refusal::with_detail(
+        NyCode::MaskedExpression,
+        "constraint guess oracle",
+        format!(
+            "column {} is covered by {} constraint {} over masked column {}, which treats NULLs as equal; a NULL, DEFAULT or omitted value would confirm guesses of stored values",
+            coverage.subject(column),
+            constraint.kind.word(),
+            constraint.name,
+            column_name(masked),
+        ),
+    ))
+}
+fn blind_refusal(write: &ColumnRef, coverage: &Coverage) -> Refusal {
+    let constraint = coverage.constraint;
+    Refusal::with_detail(
+        NyCode::TokenOutsideDomain,
+        "constraint guess oracle",
+        format!(
+            "column {} is covered by {} constraint {}, which is not an equality over columns of one blind domain; a written value would confirm guesses of stored values",
+            coverage.subject(write),
+            constraint.kind.word(),
+            constraint.name,
+        ),
+    )
+}
+/// Refuse deleting or rekeying a row that a foreign key references, unless
+/// the key compares only plain columns or only columns blind in one domain.
+///
+/// The referential action (a NO ACTION or RESTRICT error, a CASCADE or SET
+/// NULL change in child rows) confirms whether a child value equals the
+/// removed key, so it is an oracle whenever either side is protected. The
+/// snapshot does not record the action, so every action is treated alike.
+fn referenced_guard(coverage: &Coverage, table: &str, policy: &Policy) -> Result<(), Refusal> {
+    let constraint = coverage.constraint;
+    let involved: Vec<&ColumnRef> = coverage.involved().collect();
+    let protections: Vec<_> = involved.iter().map(|c| protection(policy, c)).collect();
+    if protections.iter().all(|p| *p == Protection::Plain) {
+        return Ok(());
+    }
+    let unresolved = constraint.other.is_empty();
+    if let Some(Protection::Blind(domain)) = protections.first()
+        && !unresolved
+        && !constraint.inexact
+        && protections.iter().all(|p| p == &Protection::Blind(domain))
+    {
+        return Ok(());
+    }
+    // Name a masked referencing column before a masked referenced one.
+    let masked = involved
+        .iter()
+        .zip(&protections)
+        .rev()
+        .find(|(_, p)| **p == Protection::Masked)
+        .map(|(c, _)| *c);
+    let name = &constraint.name;
+    let effect = "deleting or rekeying a referenced row would confirm guesses of stored values";
+    Err(match masked {
+        Some(masked) => Refusal::with_detail(
+            NyCode::MaskedExpression,
+            "constraint guess oracle",
+            format!(
+                "table {table} is referenced by foreign key constraint {name} over masked column {}; {effect}",
+                column_name(masked)
+            ),
+        ),
+        None if unresolved => Refusal::with_detail(
+            NyCode::MaskedExpression,
+            "constraint guess oracle",
+            format!(
+                "table {table} may be referenced by foreign key constraint {name} whose columns are unknown; {effect}"
+            ),
+        ),
+        None => Refusal::with_detail(
+            NyCode::TokenOutsideDomain,
+            "constraint guess oracle",
+            format!(
+                "table {table} is referenced by foreign key constraint {name}, which is not an equality over columns of one blind domain; {effect}"
+            ),
+        ),
+    })
+}
+/// Refuse a statement that deletes rows from a table referenced by a foreign
+/// key with a protected side. A foreign key whose referenced table could not
+/// be resolved may reference any table, so its protected referencing columns
+/// refuse every delete.
+fn delete_guard(stmt: &ResolvedStatement, policy: &Policy, coverages: &[Coverage]) -> Result<(), Refusal> {
+    let Some((schema, table)) = &stmt.deletes_from else {
+        return Ok(());
+    };
+    for coverage in coverages {
+        let constraint = coverage.constraint;
+        let referenced = constraint.kind == crate::schema::ConstraintKind::FkReferenced
+            && constraint.schema == *schema
+            && constraint.table == *table;
+        let unresolved =
+            constraint.kind == crate::schema::ConstraintKind::FkReferencing && constraint.other.is_empty();
+        if referenced || unresolved {
+            referenced_guard(coverage, table, policy)?;
+        }
+    }
+    Ok(())
+}
+/// Refuse writes whose constraint checks would compare a caller-influenced
+/// value with stored protected values (a membership oracle).
+///
+/// A chosen value may not reach any column of a constraint that involves a
+/// masked column (or a foreign key whose other side is unknown), nor a foreign
+/// key, check, exclusion or inexact index that involves a blind column. A token
+/// may reach only primary-key, unique or foreign-key equality whose columns,
+/// on both sides, are all blind in the token's domain. NULL, DEFAULT and
+/// omitted values are allowed, except in a primary key or unique constraint
+/// over a masked column that treats NULLs as equal. The referenced side of a
+/// foreign key counts only for writes that change an existing row.
+fn constraint_guard(
+    stmt: &ResolvedStatement,
+    policy: &Policy,
+    snapshot: &Snapshot,
+) -> Result<(), Refusal> {
+    if stmt.writes.is_empty() && stmt.omits.is_empty() && stmt.deletes_from.is_none() {
+        return Ok(());
+    }
+    let coverages = coverages(snapshot);
+    delete_guard(stmt, policy, &coverages)?;
+    for write in &stmt.writes {
+        let (nothing, token) = match written(write) {
+            Written::Nothing => (true, None),
+            Written::Token(domain) => (false, Some(domain)),
+            Written::Chosen => (false, None),
+        };
+        for coverage in coverages.iter().filter(|c| c.covers(&write.column)) {
+            let constraint = coverage.constraint;
+            if constraint.kind == crate::schema::ConstraintKind::FkReferenced {
+                // A referenced key is checked against its children only when
+                // an existing row's value changes, never when a new row is
+                // inserted; the old value is checked whatever replaces it.
+                if !write.replaces {
+                    continue;
+                }
+                referenced_guard(coverage, &write.column.table, policy)?;
+            }
+            if nothing {
+                null_guard(&write.column, coverage, policy)?;
+                continue;
+            }
+            let involved: Vec<&ColumnRef> = coverage.involved().collect();
+            let protections: Vec<_> = involved.iter().map(|c| protection(policy, c)).collect();
+            let unresolved = constraint.kind.is_foreign_key() && constraint.other.is_empty();
+            let masked = involved
+                .iter()
+                .zip(&protections)
+                .find(|(_, p)| **p == Protection::Masked)
+                .map(|(c, _)| *c);
+            match token {
+                None => {
+                    if masked.is_some() || unresolved {
+                        return Err(masked_refusal(&write.column, coverage, masked));
+                    }
+                    let blind = protections.iter().any(|p| matches!(p, Protection::Blind(_)));
+                    let tuple_equality = !constraint.inexact
+                        && matches!(
+                            constraint.kind,
+                            crate::schema::ConstraintKind::PrimaryKey
+                                | crate::schema::ConstraintKind::Unique
+                        );
+                    if blind && !tuple_equality {
+                        return Err(blind_refusal(&write.column, coverage));
+                    }
+                }
+                Some(domain) => {
+                    let same_domain = !unresolved
+                        && !constraint.inexact
+                        && constraint.kind.is_equality()
+                        && protections.iter().all(|p| *p == Protection::Blind(domain));
+                    if !same_domain {
+                        return Err(if masked.is_some() || unresolved {
+                            masked_refusal(&write.column, coverage, masked)
+                        } else {
+                            blind_refusal(&write.column, coverage)
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for column in &stmt.omits {
+        for coverage in coverages.iter().filter(|c| c.covers(column)) {
+            null_guard(column, coverage, policy)?;
+        }
+    }
+    Ok(())
+}
+/// A masked or blind column whose writes the constraint guard restricts.
+pub(crate) struct RestrictedColumn<'a> {
+    /// The protected column.
+    pub column: ColumnRef,
+    /// Whether the column is masked (otherwise blind).
+    pub masked: bool,
+    /// The first constraint that restricts it, preferring one that also
+    /// refuses NULL.
+    pub constraint: &'a ConstraintCoverage,
+    /// Whether NULL, DEFAULT and omitted values are refused too (a masked
+    /// column in a primary key or unique constraint that treats NULLs as equal).
+    pub nulls_refused: bool,
+}
+/// Masked and blind columns whose writes the constraint guard restricts: a
+/// masked column covered by any constraint accepts only NULL or DEFAULT (and
+/// nothing, not even an omitted value, when that constraint is a key or
+/// unique constraint that treats NULLs as equal), and a blind column accepts
+/// no token unless every constraint covering it is an equality over columns
+/// of its own domain.
+pub(crate) fn restricted_columns<'a>(
+    policy: &Policy,
+    snapshot: &'a Snapshot,
+) -> Vec<RestrictedColumn<'a>> {
+    let mut seen = BTreeMap::new();
+    let mut out: Vec<RestrictedColumn<'a>> = vec![];
+    for coverage in coverages(snapshot) {
+        let constraint = coverage.constraint;
+        let unresolved = constraint.kind.is_foreign_key() && constraint.other.is_empty();
+        for column in coverage.columns.iter().cloned() {
+            let restricted = match protection(policy, &column) {
+                Protection::Plain => None,
+                Protection::Masked => Some(true),
+                Protection::Blind(domain) => {
+                    let same_domain = !unresolved
+                        && !constraint.inexact
+                        && constraint.kind.is_equality()
+                        && coverage
+                            .involved()
+                            .all(|c| protection(policy, c) == Protection::Blind(domain));
+                    (!same_domain).then_some(false)
+                }
+            };
+            let Some(masked) = restricted else {
+                continue;
+            };
+            let nulls_refused = masked && null_equal(constraint);
+            match seen.get(&column) {
+                None => {
+                    seen.insert(column.clone(), out.len());
+                    out.push(RestrictedColumn {
+                        column,
+                        masked,
+                        constraint,
+                        nulls_refused,
+                    });
+                }
+                Some(&index) if nulls_refused && !out[index].nulls_refused => {
+                    out[index].constraint = constraint;
+                    out[index].nulls_refused = true;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    out
 }
 /// Check resolved information flows and build a deterministic rewrite plan.
 pub fn check(
@@ -254,6 +671,7 @@ pub fn check(
             }
         }
     }
+    constraint_guard(stmt, policy, snapshot)?;
     let mut params: BTreeMap<u32, (DomainName, ColumnType)> = BTreeMap::new();
     let mut literals = vec![];
     for input in plan.inputs {
@@ -444,6 +862,7 @@ mod tests {
             let mut s = stmt();
             s.kind = StatementKind::Update;
             s.writes.push(WriteTarget {
+                replaces: false,
                 column: c.clone(),
                 label: Label::Masked,
                 value,
@@ -455,6 +874,7 @@ mod tests {
         let mut copy = stmt();
         copy.kind = StatementKind::Insert;
         copy.writes.push(WriteTarget {
+            replaces: false,
             column: col("notes", "body"),
             label: Label::Plain,
             value: ValueSource::Column {
@@ -581,6 +1001,7 @@ mod tests {
             let mut write = stmt();
             write.kind = StatementKind::Insert;
             write.writes.push(WriteTarget {
+                replaces: false,
                 column: address.clone(),
                 label: labels[&address].clone(),
                 value: column("customers", "email", labels[&email].clone()),
@@ -737,6 +1158,8 @@ mod tests {
             outputs: vec![],
             uses: vec![],
             writes: vec![],
+            deletes_from: None,
+            omits: vec![],
             param_count: 5,
             plain_params: vec![],
             source_span: Span { start: 0, end: 100 },
@@ -823,6 +1246,7 @@ mod tests {
             denied(&s, NyCode::NotAnalysable);
             s.uses.clear();
             s.writes.push(WriteTarget {
+                replaces: false,
                 column: col("notes", "body"),
                 label: Label::Plain,
                 value: ValueSource::Null,
@@ -1054,6 +1478,7 @@ mod tests {
             let mut s = stmt();
             s.kind = StatementKind::Insert;
             s.writes.push(WriteTarget {
+                replaces: false,
                 column: col("outbox", "to_address"),
                 label: label("email"),
                 value,
@@ -1083,6 +1508,7 @@ mod tests {
             };
             let mut s = stmt();
             s.writes.push(WriteTarget {
+                replaces: false,
                 column: col("outbox", "to_address"),
                 label: label("email"),
                 value,
@@ -1107,6 +1533,7 @@ mod tests {
             ] {
                 let mut s = stmt();
                 s.writes.push(WriteTarget {
+                    replaces: false,
                     column: target_col.clone(),
                     label: target.clone(),
                     value,
@@ -1135,6 +1562,7 @@ mod tests {
                     };
                     let mut s = stmt();
                     s.writes.push(WriteTarget {
+                        replaces: false,
                         column: target_col.clone(),
                         label: target.clone(),
                         value,
@@ -1145,6 +1573,7 @@ mod tests {
         }
         let mut s = stmt();
         s.writes.push(WriteTarget {
+            replaces: false,
             column: col("notes", "body"),
             label: Label::Tainted,
             value: ValueSource::Null,
@@ -1196,6 +1625,7 @@ mod tests {
         let (p, mut snap) = fixture();
         snap.relations[1].columns[0].ty = ColumnType::Int4;
         s.writes.push(WriteTarget {
+            replaces: false,
             column: col("outbox", "to_address"),
             label: label("email"),
             value: ValueSource::Param(1),
@@ -1353,6 +1783,7 @@ mod tests {
             }
             let mut s = stmt();
             s.writes.push(WriteTarget {
+                replaces: false,
                 column: col("customers", "email"),
                 label: label.clone(),
                 value: ValueSource::Null,

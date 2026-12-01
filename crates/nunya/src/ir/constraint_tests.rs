@@ -1,0 +1,746 @@
+//! Constraint guess oracles: every write route refuses a chosen value that a
+//! constraint would compare with stored protected values, before upstream.
+use super::{RewritePlan, check::check};
+use crate::{
+    dialect::{Lowering, googlesql::lower_gsql, pg::PgLowering, spanner_struct::lower_mutation},
+    error::{NyCode, Refusal},
+    policy::{DomainName, Policy, ReadLogSink, Treatment},
+    schema::{
+        Column, ColumnRef, ConstraintCoverage, ConstraintKind, DependentKind, DependentObject,
+        Relation, RelationKind, Snapshot, generated_name,
+    },
+    value::ColumnType,
+};
+use googleapis_tonic_google_spanner_v1::google::spanner::v1::{Mutation, mutation};
+use prost_types::{ListValue, Value, value::Kind};
+use std::collections::BTreeMap;
+
+const TABLES: &[(&str, &[(&str, &str)])] = &[
+    ("api_keys", &[("id", "show"), ("secret", "masked"), ("owner", "show"), ("note", "show")]),
+    ("vault", &[("code", "masked"), ("body", "show")]),
+    ("coupons", &[("id", "show"), ("code", "codes"), ("amount", "show"), ("hint", "codes")]),
+    ("owners", &[("name", "show")]),
+    (
+        "redemptions",
+        &[
+            ("id", "show"),
+            ("key_secret", "show"),
+            ("vault_code", "codes"),
+            ("coupon_code", "codes"),
+            ("owner_tok", "codes"),
+        ],
+    ),
+    ("bookings", &[("room", "show"), ("holder", "masked")]),
+    ("notes", &[("id", "show"), ("body", "show")]),
+    ("teams", &[("id", "show")]),
+    ("groups", &[("id", "show")]),
+    ("members", &[("id", "show"), ("team_id", "show"), ("group_secret", "masked")]),
+    ("promos", &[("id", "show"), ("code", "masked"), ("alias", "masked"), ("label", "show")]),
+];
+/// Generated columns (table, column, columns read), with no policy rule of
+/// their own: promos.code_lower and promos.label_lower carry unique
+/// constraints, promos.alias_upper none.
+const GENERATED: &[(&str, &str, &[&str])] = &[
+    ("promos", "code_lower", &["code"]),
+    ("promos", "alias_upper", &["alias"]),
+    ("promos", "label_lower", &["label"]),
+];
+
+fn fixture(schema: &str) -> (Snapshot, Policy) {
+    fixture_with(schema, false)
+}
+/// The fixture with every primary key and unique constraint treating NULLs
+/// as equal (Spanner without NULL_FILTERED, PostgreSQL NULLS NOT DISTINCT).
+fn fixture_with(schema: &str, nulls_equal: bool) -> (Snapshot, Policy) {
+    let mut policy = Policy {
+        retired_domains: Default::default(),
+        json_filters: Default::default(),
+        columns: BTreeMap::new(),
+        domains: BTreeMap::new(),
+        snapshot_max_age_ms: 0,
+        readlog: ReadLogSink::Stdout,
+    };
+    let reference = |table: &str, column: &str| ColumnRef {
+        schema: schema.into(),
+        table: table.into(),
+        column: column.into(),
+    };
+    let mut relations = vec![];
+    for (table, columns) in TABLES {
+        for (column, treatment) in *columns {
+            policy.columns.insert(
+                reference(table, column),
+                match *treatment {
+                    "show" => Treatment::Show,
+                    "masked" => Treatment::Masked { placeholder: None },
+                    domain => Treatment::Blind {
+                        domain: DomainName(domain.into()),
+                    },
+                },
+            );
+        }
+        relations.push(Relation {
+            schema: schema.into(),
+            name: (*table).into(),
+            kind: RelationKind::Table,
+            columns: columns
+                .iter()
+                .map(|(name, _)| Column {
+                    name: (*name).into(),
+                    ty: if matches!(*name, "id" | "amount" | "room") {
+                        ColumnType::Int8
+                    } else {
+                        ColumnType::Text
+                    },
+                    nullable: true,
+                    generated: None,
+                    default: None,
+                })
+                .collect(),
+            view_definition: None,
+            primary_key: vec![],
+        });
+    }
+    let mut dependents = vec![];
+    for (table, column, reads) in GENERATED {
+        let relation = relations.iter_mut().find(|r| r.name == *table).expect("table");
+        relation.columns.push(Column {
+            name: (*column).into(),
+            ty: ColumnType::Text,
+            nullable: true,
+            generated: Some(format!("LOWER({})", reads.join(", "))),
+            default: None,
+        });
+        dependents.push(DependentObject {
+            kind: DependentKind::GeneratedColumn,
+            name: generated_name(schema, table, column),
+            reads: reads.iter().map(|c| reference(table, c)).collect(),
+            writes_table: None,
+        });
+    }
+    let constraint = |table: &str, kind, name: &str, columns: &[&str], other: &[(&str, &str)]| {
+        ConstraintCoverage {
+            schema: schema.into(),
+            table: table.into(),
+            kind,
+            name: name.into(),
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            other: other.iter().map(|(t, c)| reference(t, c)).collect(),
+            inexact: false,
+            nulls_equal: nulls_equal && matches!(kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique),
+        }
+    };
+    use ConstraintKind::*;
+    let mut constraints = vec![
+        constraint("api_keys", PrimaryKey, "api_keys_pkey", &["id"], &[]),
+        constraint("api_keys", Unique, "api_keys_secret_key", &["secret"], &[]),
+        constraint("api_keys", Unique, "api_keys_secret_owner_key", &["secret", "owner"], &[]),
+        constraint("vault", PrimaryKey, "vault_pkey", &["code"], &[]),
+        constraint("coupons", PrimaryKey, "coupons_pkey", &["id"], &[]),
+        constraint("coupons", Unique, "coupons_code_key", &["code"], &[]),
+        constraint("coupons", Check, "coupons_amount_check", &["amount"], &[]),
+        constraint("coupons", Check, "coupons_hint_check", &["hint"], &[]),
+        constraint("owners", PrimaryKey, "owners_pkey", &["name"], &[]),
+        constraint("redemptions", PrimaryKey, "redemptions_pkey", &["id"], &[]),
+        constraint("bookings", Exclusion, "bookings_excl", &["room", "holder"], &[]),
+        constraint("notes", PrimaryKey, "notes_pkey", &["id"], &[]),
+        constraint("teams", PrimaryKey, "teams_pkey", &["id"], &[]),
+        constraint("groups", PrimaryKey, "groups_pkey", &["id"], &[]),
+        constraint("members", PrimaryKey, "members_pkey", &["id"], &[]),
+        constraint("promos", PrimaryKey, "promos_pkey", &["id"], &[]),
+        constraint("promos", Unique, "promos_code_lower_key", &["code_lower"], &[]),
+        constraint("promos", Unique, "promos_label_lower_key", &["label_lower"], &[]),
+    ];
+    for (name, child, parent, column) in [
+        ("redemptions_key_fkey", "key_secret", "api_keys", "secret"),
+        ("redemptions_vault_fkey", "vault_code", "vault", "code"),
+        ("redemptions_coupon_fkey", "coupon_code", "coupons", "code"),
+        ("redemptions_owner_fkey", "owner_tok", "owners", "name"),
+        ("members_team_fkey", "team_id", "teams", "id"),
+        ("members_group_fkey", "group_secret", "groups", "id"),
+    ] {
+        let table = if name.starts_with("members") { "members" } else { "redemptions" };
+        constraints.push(constraint(table, FkReferencing, name, &[child], &[(parent, column)]));
+        constraints.push(constraint(parent, FkReferenced, name, &[column], &[(table, child)]));
+    }
+    for relation in &mut relations {
+        relation.primary_key = constraints
+            .iter()
+            .filter(|c| c.kind == PrimaryKey && c.table == relation.name)
+            .flat_map(|c| c.columns.clone())
+            .collect();
+    }
+    let snapshot = Snapshot::new(relations, dependents, vec![schema.into()], 0).with_constraints(constraints);
+    let policy = crate::policy::effective::legacy_policy(policy, &snapshot);
+    (snapshot, policy)
+}
+
+fn pg(sql: &str) -> Result<RewritePlan, Refusal> {
+    pg_with(false, sql)
+}
+fn pg_with(nulls_equal: bool, sql: &str) -> Result<RewritePlan, Refusal> {
+    let (snapshot, policy) = fixture_with("public", nulls_equal);
+    let statements = PgLowering.lower(sql, &snapshot, &policy, &[])?;
+    assert_eq!(statements.len(), 1, "{sql}");
+    check(&statements[0], &policy, &snapshot)
+}
+fn gsql(sql: &str) -> Result<RewritePlan, Refusal> {
+    gsql_with(false, sql)
+}
+fn gsql_with(nulls_equal: bool, sql: &str) -> Result<RewritePlan, Refusal> {
+    let (snapshot, policy) = fixture_with("", nulls_equal);
+    let (statement, _) = lower_gsql(sql, &snapshot, &policy)?;
+    check(&statement, &policy, &snapshot)
+}
+fn text(value: &str) -> Value {
+    Value {
+        kind: Some(Kind::StringValue(value.into())),
+    }
+}
+fn null() -> Value {
+    Value {
+        kind: Some(Kind::NullValue(0)),
+    }
+}
+fn write(table: &str, columns: &[&str], values: Vec<Value>) -> mutation::Write {
+    mutation::Write {
+        table: table.into(),
+        columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+        values: vec![ListValue { values }],
+    }
+}
+fn mutate(operation: mutation::Operation) -> Result<RewritePlan, Refusal> {
+    mutate_with(false, operation)
+}
+fn mutate_with(nulls_equal: bool, operation: mutation::Operation) -> Result<RewritePlan, Refusal> {
+    let (snapshot, policy) = fixture_with("", nulls_equal);
+    let lowered = lower_mutation(
+        &Mutation {
+            operation: Some(operation),
+        },
+        &snapshot,
+        &policy,
+    )?;
+    check(&lowered.stmt, &policy, &snapshot)
+}
+fn refused(result: Result<RewritePlan, Refusal>, code: NyCode, what: &str) -> Refusal {
+    let error = result.expect_err(what);
+    assert_eq!(error.code, code, "{what}: {}", error.message());
+    error
+}
+
+#[test]
+fn postgres_routes_refuse_chosen_values_into_masked_constraints() {
+    let masked = [
+        // Masked unique column: simple and extended protocol, ON CONFLICT, SELECT source.
+        "INSERT INTO api_keys (id, secret) VALUES (1, 'guess')",
+        "INSERT INTO api_keys (id, secret) VALUES ($1, $2)",
+        "INSERT INTO api_keys (id, secret) VALUES (1, 'guess') ON CONFLICT DO NOTHING",
+        "INSERT INTO api_keys (id, secret) VALUES (1, $1) RETURNING id",
+        "INSERT INTO api_keys (id, secret) SELECT id, body FROM notes",
+        "INSERT INTO api_keys (id, secret) VALUES (1, lower($1))",
+        "UPDATE api_keys SET secret = $1 WHERE id = 1",
+        "INSERT INTO api_keys (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET secret = 'guess'",
+        // Masked primary key.
+        "INSERT INTO vault (code, body) VALUES ($1, 'x')",
+        "UPDATE vault SET code = 'guess' WHERE body = 'x'",
+        // Composite (masked, plain) unique: updating only the plain part.
+        "UPDATE api_keys SET owner = 'x' WHERE id = 1",
+        "INSERT INTO api_keys (id, owner) VALUES (1, 'x')",
+        // Plain and blind children referencing masked parents.
+        "INSERT INTO redemptions (id, key_secret) VALUES (1, $1)",
+        "INSERT INTO redemptions (id, vault_code) VALUES (1, $1)",
+        // Exclusion constraint over a masked column.
+        "INSERT INTO bookings (room) VALUES (1)",
+    ];
+    for sql in masked {
+        refused(pg(sql), NyCode::MaskedExpression, sql);
+    }
+    let blind = [
+        // Blind child referencing a plain parent.
+        "INSERT INTO redemptions (id, owner_tok) VALUES (1, $1)",
+        // A check constraint over a blind column.
+        "INSERT INTO coupons (id, hint) VALUES (1, $1)",
+        "UPDATE coupons SET hint = 'tok' WHERE id = 1",
+        // Changing a plain parent key referenced by a blind child reveals
+        // whether a child token's plaintext equals the old key.
+        "UPDATE owners SET name = 'x' WHERE name = 'y'",
+        "INSERT INTO owners (name) VALUES ('x') ON CONFLICT (name) DO UPDATE SET name = 'y'",
+    ];
+    for sql in blind {
+        refused(pg(sql), NyCode::TokenOutsideDomain, sql);
+    }
+    let error = refused(
+        pg("INSERT INTO api_keys (id, secret) VALUES (1, $1)"),
+        NyCode::MaskedExpression,
+        "message",
+    );
+    assert_eq!(
+        error.message(),
+        "column api_keys.secret is covered by unique constraint api_keys_secret_key over masked column api_keys.secret; a chosen value would confirm guesses of stored values"
+    );
+    assert_eq!(
+        refused(pg("UPDATE api_keys SET owner = $1 WHERE id = 1"), NyCode::MaskedExpression, "composite").message(),
+        "column api_keys.owner is covered by unique constraint api_keys_secret_owner_key over masked column api_keys.secret; a chosen value would confirm guesses of stored values"
+    );
+    assert_eq!(
+        refused(pg("INSERT INTO coupons (id, hint) VALUES (1, $1)"), NyCode::TokenOutsideDomain, "check").message(),
+        "column coupons.hint is covered by check constraint coupons_hint_check, which is not an equality over columns of one blind domain; a written value would confirm guesses of stored values"
+    );
+}
+
+#[test]
+fn postgres_routes_keep_legitimate_writes() {
+    for sql in [
+        // Same-domain tokens into blind unique, primary-key and foreign-key columns.
+        "INSERT INTO coupons (id, code) VALUES (1, $1)",
+        "INSERT INTO coupons (id, code) VALUES (1, 'tok') ON CONFLICT DO NOTHING",
+        "UPDATE coupons SET code = $1 WHERE id = 1",
+        "INSERT INTO redemptions (id, coupon_code) VALUES (1, $1)",
+        // NULL, DEFAULT and omitted protected columns.
+        "INSERT INTO api_keys (id, secret, note) VALUES (1, NULL, 'x')",
+        "INSERT INTO api_keys (id, secret) VALUES (1, DEFAULT)",
+        "UPDATE members SET group_secret = NULL WHERE id = 1",
+        "INSERT INTO vault (body) VALUES ('x')",
+        "INSERT INTO redemptions (id, key_secret, owner_tok) VALUES (1, NULL, NULL)",
+        // Plain columns whose constraints involve no protected column.
+        "INSERT INTO api_keys (id, note) VALUES (1, 'x')",
+        "UPDATE api_keys SET note = $1 WHERE id = 1",
+        "INSERT INTO coupons (id, amount) VALUES (1, 5)",
+        // A new parent row is never checked against its children.
+        "INSERT INTO owners (name) VALUES ($1)",
+        "INSERT INTO api_keys (id, note) VALUES (1, 'x') ON CONFLICT DO NOTHING",
+        "INSERT INTO notes (id, body) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET body = 'x'",
+    ] {
+        pg(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+    }
+}
+
+#[test]
+fn googlesql_dml_refuses_guesses_and_keeps_legitimate_writes() {
+    for sql in [
+        "INSERT INTO api_keys (id, secret) VALUES (1, @secret)",
+        "INSERT INTO api_keys (id, secret) VALUES (1, @secret) THEN RETURN id",
+        "INSERT INTO api_keys (id, secret) VALUES (1, 'guess')",
+        "UPDATE api_keys SET secret = @secret WHERE id = 1",
+        "UPDATE api_keys SET owner = @owner WHERE id = 1 THEN RETURN id",
+        "INSERT INTO vault (code, body) VALUES (@code, 'x')",
+        "INSERT INTO redemptions (id, key_secret) VALUES (1, @k)",
+        "INSERT INTO redemptions (id, vault_code) VALUES (1, @tok)",
+    ] {
+        refused(gsql(sql), NyCode::MaskedExpression, sql);
+    }
+    for sql in [
+        "INSERT INTO redemptions (id, owner_tok) VALUES (1, @tok)",
+        "INSERT INTO coupons (id, hint) VALUES (1, @tok) THEN RETURN id",
+    ] {
+        refused(gsql(sql), NyCode::TokenOutsideDomain, sql);
+    }
+    for sql in [
+        "INSERT INTO coupons (id, code) VALUES (1, @tok) THEN RETURN id",
+        "INSERT INTO redemptions (id, coupon_code) VALUES (1, @tok)",
+        "INSERT INTO api_keys (id, secret, note) VALUES (1, NULL, 'x')",
+        "INSERT INTO api_keys (id, note) VALUES (1, @note)",
+        "UPDATE api_keys SET note = @note WHERE id = 1 THEN RETURN id",
+        "INSERT INTO notes (id, body) VALUES (1, 'x')",
+    ] {
+        gsql(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+    }
+}
+
+#[test]
+fn native_mutations_refuse_guesses_and_keep_legitimate_writes() {
+    use mutation::Operation::{Insert, InsertOrUpdate, Replace, Update};
+    let operations: [fn(mutation::Write) -> mutation::Operation; 4] =
+        [Insert, Update, InsertOrUpdate, Replace];
+    for operation in operations {
+        // A masked unique column, a masked primary key (an Update keyed by it
+        // fails exactly when the guessed row is absent) and a masked parent.
+        refused(
+            mutate(operation(write("api_keys", &["id", "secret"], vec![text("1"), text("guess")]))),
+            NyCode::MaskedExpression,
+            "masked unique",
+        );
+        refused(
+            mutate(operation(write("vault", &["code", "body"], vec![text("guess"), text("x")]))),
+            NyCode::MaskedExpression,
+            "masked primary key",
+        );
+        refused(
+            mutate(operation(write("redemptions", &["id", "key_secret"], vec![text("1"), text("guess")]))),
+            NyCode::MaskedExpression,
+            "masked parent",
+        );
+        refused(
+            mutate(operation(write("redemptions", &["id", "owner_tok"], vec![text("1"), text("tok")]))),
+            NyCode::TokenOutsideDomain,
+            "plain parent",
+        );
+        refused(
+            mutate(operation(write("coupons", &["id", "hint"], vec![text("1"), text("tok")]))),
+            NyCode::TokenOutsideDomain,
+            "blind check",
+        );
+        let plan = mutate(operation(write("coupons", &["id", "code"], vec![text("1"), text("tok")]))).unwrap();
+        assert_eq!(plan.inputs.len(), 1, "the same-domain token is decrypted");
+        let nulls = mutate(operation(write("api_keys", &["id", "secret", "note"], vec![text("1"), null(), text("x")])));
+        if matches!(operation(write("owners", &[], vec![])), Insert(_)) {
+            nulls.unwrap();
+        } else {
+            // A plain child references the masked column: changing it (even
+            // to NULL) or replacing the row confirms whether it is referenced.
+            refused(nulls, NyCode::MaskedExpression, "rekey of a referenced row");
+        }
+        mutate(operation(write("redemptions", &["id", "coupon_code"], vec![text("1"), text("tok")]))).unwrap();
+        mutate(operation(write("notes", &["id", "body"], vec![text("1"), text("x")]))).unwrap();
+        // Key columns only identify the row for Update and InsertOrUpdate, so
+        // a referenced key cannot change; Replace deletes the referenced row.
+        let parent = mutate(operation(write("owners", &["name"], vec![text("x")])));
+        if matches!(operation(write("owners", &[], vec![])), Replace(_)) {
+            refused(parent, NyCode::TokenOutsideDomain, "parent replace");
+        } else {
+            parent.unwrap();
+        }
+    }
+}
+
+#[test]
+fn unresolved_and_inexact_constraints_fail_closed() {
+    let (snapshot, policy) = fixture("public");
+    let mut constraints = snapshot.constraints.clone();
+    constraints.push(ConstraintCoverage {
+        schema: "public".into(),
+        table: "notes".into(),
+        kind: ConstraintKind::FkReferencing,
+        name: "notes_unknown_fkey".into(),
+        columns: vec!["body".into()],
+        other: vec![],
+        inexact: true,
+        nulls_equal: false,
+    });
+    constraints.push(ConstraintCoverage {
+        schema: "public".into(),
+        table: "coupons".into(),
+        kind: ConstraintKind::Unique,
+        name: "coupons_lower_code".into(),
+        columns: vec!["code".into()],
+        other: vec![],
+        inexact: true,
+        nulls_equal: false,
+    });
+    let snapshot = snapshot.with_constraints(constraints);
+    let run = |sql: &str| {
+        let statements = PgLowering.lower(sql, &snapshot, &policy, &[]).unwrap();
+        check(&statements[0], &policy, &snapshot)
+    };
+    assert_eq!(
+        refused(run("UPDATE notes SET body = 'x' WHERE id = 1"), NyCode::MaskedExpression, "unknown parent").message(),
+        "column notes.body is covered by foreign key constraint notes_unknown_fkey whose referenced columns are unknown; a chosen value would confirm guesses of stored values"
+    );
+    refused(run("INSERT INTO coupons (id, code) VALUES (1, $1)"), NyCode::TokenOutsideDomain, "expression index");
+    run("UPDATE notes SET body = NULL WHERE id = 1").unwrap();
+}
+
+#[test]
+fn parent_deletes_and_rekeys_refused_when_a_protected_side_references_them() {
+    let masked = [
+        // Masked child: simple and extended protocol, USING and RETURNING.
+        "DELETE FROM groups WHERE id = 1",
+        "DELETE FROM groups WHERE id = $1",
+        "DELETE FROM groups USING teams WHERE groups.id = teams.id RETURNING groups.id",
+        // Masked parent column referenced by a blind or a plain child.
+        "DELETE FROM vault WHERE body = 'x'",
+        "DELETE FROM api_keys WHERE id = 1",
+        // Rekeying a referenced row, whatever the new value.
+        "UPDATE groups SET id = 2 WHERE id = 1",
+        "UPDATE groups SET id = NULL WHERE id = 1",
+        "UPDATE api_keys SET secret = NULL WHERE id = 1",
+        "INSERT INTO groups (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 2",
+    ];
+    for sql in masked {
+        refused(pg(sql), NyCode::MaskedExpression, sql);
+    }
+    assert_eq!(
+        refused(pg("DELETE FROM groups WHERE id = 1"), NyCode::MaskedExpression, "message").message(),
+        "table groups is referenced by foreign key constraint members_group_fkey over masked column members.group_secret; deleting or rekeying a referenced row would confirm guesses of stored values"
+    );
+    // A blind child referencing a plain parent.
+    for sql in ["DELETE FROM owners WHERE name = 'x'", "UPDATE owners SET name = NULL WHERE name = 'x'"] {
+        refused(pg(sql), NyCode::TokenOutsideDomain, sql);
+    }
+    assert_eq!(
+        refused(pg("DELETE FROM owners WHERE name = $1"), NyCode::TokenOutsideDomain, "message").message(),
+        "table owners is referenced by foreign key constraint redemptions_owner_fkey, which is not an equality over columns of one blind domain; deleting or rekeying a referenced row would confirm guesses of stored values"
+    );
+    refused(pg("TRUNCATE groups"), NyCode::StatementNotAllowed, "truncate");
+    refused(pg("TRUNCATE teams"), NyCode::StatementNotAllowed, "truncate");
+    for sql in [
+        // Plain child of a plain parent, same-domain blind child of a blind parent.
+        "DELETE FROM teams WHERE id = 1",
+        "DELETE FROM teams WHERE id = $1 RETURNING id",
+        "UPDATE teams SET id = 2 WHERE id = 1",
+        "DELETE FROM coupons WHERE id = 1",
+        "DELETE FROM coupons USING notes WHERE coupons.id = notes.id",
+        // Children and unreferenced tables.
+        "DELETE FROM members WHERE id = 1",
+        "DELETE FROM notes WHERE id = 1",
+    ] {
+        pg(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+    }
+}
+
+#[test]
+fn googlesql_parent_deletes_refused_when_a_protected_child_references_them() {
+    for sql in [
+        "DELETE FROM groups WHERE id = 1",
+        "DELETE FROM groups WHERE id = @id THEN RETURN id",
+        "DELETE groups WHERE id = @id",
+        "DELETE FROM vault WHERE body = 'x'",
+        "UPDATE groups SET id = NULL WHERE id = 1",
+    ] {
+        refused(gsql(sql), NyCode::MaskedExpression, sql);
+    }
+    refused(
+        gsql("DELETE FROM owners WHERE name = @n THEN RETURN name"),
+        NyCode::TokenOutsideDomain,
+        "blind child",
+    );
+    refused(gsql("TRUNCATE TABLE groups"), NyCode::StatementNotAllowed, "truncate");
+    for sql in [
+        "DELETE FROM teams WHERE id = @id THEN RETURN id",
+        "DELETE FROM coupons WHERE id = 1",
+        "DELETE FROM members WHERE id = 1",
+    ] {
+        gsql(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+    }
+}
+
+#[test]
+fn delete_and_replace_mutations_refused_when_a_protected_child_references_them() {
+    use googleapis_tonic_google_spanner_v1::google::spanner::v1::{KeyRange, KeySet, key_range};
+    use mutation::Operation::{Delete, InsertOrUpdate, Replace, Update};
+    let delete = |table: &str, key_set: KeySet| {
+        mutate(Delete(mutation::Delete {
+            table: table.into(),
+            key_set: Some(key_set),
+        }))
+    };
+    let keys = KeySet {
+        keys: vec![ListValue { values: vec![text("1")] }],
+        ..Default::default()
+    };
+    let range = KeySet {
+        ranges: vec![KeyRange {
+            start_key_type: Some(key_range::StartKeyType::StartClosed(ListValue {
+                values: vec![text("1")],
+            })),
+            end_key_type: Some(key_range::EndKeyType::EndOpen(ListValue {
+                values: vec![text("9")],
+            })),
+        }],
+        ..Default::default()
+    };
+    let all = KeySet {
+        all: true,
+        ..Default::default()
+    };
+    for key_set in [keys, range, all] {
+        refused(delete("groups", key_set.clone()), NyCode::MaskedExpression, "masked child");
+        refused(delete("owners", key_set.clone()), NyCode::TokenOutsideDomain, "blind child");
+        delete("teams", key_set.clone()).unwrap();
+        delete("members", key_set).unwrap();
+    }
+    refused(
+        mutate(Replace(write("groups", &["id"], vec![text("1")]))),
+        NyCode::MaskedExpression,
+        "replace",
+    );
+    mutate(Replace(write("teams", &["id"], vec![text("1")]))).unwrap();
+    // Update and InsertOrUpdate cannot change a key, so writing a referenced
+    // parent's key columns is allowed.
+    mutate(Update(write("groups", &["id"], vec![text("1")]))).unwrap();
+    mutate(InsertOrUpdate(write("groups", &["id"], vec![text("1")]))).unwrap();
+}
+
+const NULL_EQUAL: &str = "column api_keys.secret is covered by unique constraint api_keys_secret_key over masked column api_keys.secret, which treats NULLs as equal; a NULL, DEFAULT or omitted value would confirm guesses of stored values";
+
+#[test]
+fn postgres_null_writes_refused_only_under_null_equal_unique() {
+    let null_writes = [
+        // NULL, DEFAULT and omitted values for a masked unique column.
+        "INSERT INTO api_keys (id, secret, note) VALUES (1, NULL, 'x')",
+        "INSERT INTO api_keys (id, secret) VALUES (1, DEFAULT)",
+        "INSERT INTO api_keys (id, secret) VALUES ($1, NULL)",
+        "INSERT INTO api_keys (id, note) VALUES (1, 'x')",
+        "INSERT INTO api_keys (id, note) VALUES ($1, $2) RETURNING id",
+        "INSERT INTO api_keys (id, note) VALUES (1, 'x') ON CONFLICT DO NOTHING",
+        "INSERT INTO api_keys (id, note) SELECT id, body FROM notes",
+        // The plain part of a NULL-equal (masked, plain) unique constraint.
+        "UPDATE api_keys SET owner = NULL WHERE id = 1",
+        // A masked key column left out.
+        "INSERT INTO vault (body) VALUES ('x')",
+    ];
+    for sql in null_writes {
+        pg(sql).unwrap_or_else(|e| panic!("NULLS DISTINCT {sql}: {:?} {}", e.code, e.message()));
+        refused(pg_with(true, sql), NyCode::MaskedExpression, sql);
+    }
+    assert_eq!(
+        refused(pg_with(true, "INSERT INTO api_keys (id, note) VALUES (1, 'x')"), NyCode::MaskedExpression, "omitted").message(),
+        NULL_EQUAL
+    );
+    // Changing the stored secret, which a plain child references, is refused
+    // either way; under a NULL-equal unique constraint the NULL itself is.
+    for sql in [
+        "UPDATE api_keys SET secret = NULL WHERE id = 1",
+        "UPDATE api_keys SET secret = DEFAULT WHERE id = 1 RETURNING id",
+        "INSERT INTO api_keys (id, secret) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET secret = NULL",
+    ] {
+        assert!(refused(pg(sql), NyCode::MaskedExpression, sql).message().contains("referenced by foreign key"), "{sql}");
+        assert_eq!(refused(pg_with(true, sql), NyCode::MaskedExpression, sql).message(), NULL_EQUAL, "{sql}");
+    }
+    // NULL-equal constraints over no masked column keep the exemption.
+    for sql in [
+        "INSERT INTO notes (id, body) VALUES (1, NULL)",
+        "INSERT INTO notes (id, body) VALUES (1, 'x') ON CONFLICT DO NOTHING",
+        "UPDATE members SET group_secret = NULL WHERE id = 1",
+        "INSERT INTO redemptions (id, key_secret) VALUES (1, NULL)",
+        "UPDATE api_keys SET note = NULL WHERE id = 1",
+    ] {
+        pg_with(true, sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+    }
+}
+
+#[test]
+fn googlesql_null_writes_refused_only_without_null_filtered() {
+    for sql in [
+        "INSERT INTO api_keys (id, secret, note) VALUES (1, NULL, 'x')",
+        "INSERT INTO api_keys (id, secret) VALUES (1, NULL) THEN RETURN id",
+        "INSERT INTO api_keys (id, note) VALUES (1, @note)",
+        "INSERT INTO api_keys (id, note) VALUES (1, 'x') THEN RETURN id",
+        "UPDATE api_keys SET owner = NULL WHERE id = 1",
+        "INSERT INTO vault (body) VALUES ('x')",
+    ] {
+        gsql(sql).unwrap_or_else(|e| panic!("NULL_FILTERED {sql}: {:?} {}", e.code, e.message()));
+        refused(gsql_with(true, sql), NyCode::MaskedExpression, sql);
+    }
+    for sql in [
+        "UPDATE api_keys SET secret = NULL WHERE id = 1",
+        "UPDATE api_keys SET secret = NULL WHERE id = 1 THEN RETURN id",
+    ] {
+        assert!(refused(gsql(sql), NyCode::MaskedExpression, sql).message().contains("referenced by foreign key"), "{sql}");
+        assert_eq!(refused(gsql_with(true, sql), NyCode::MaskedExpression, sql).message(), NULL_EQUAL, "{sql}");
+    }
+    assert_eq!(
+        refused(gsql_with(true, "INSERT INTO api_keys (id, note) VALUES (1, @note)"), NyCode::MaskedExpression, "omitted").message(),
+        NULL_EQUAL
+    );
+    for sql in [
+        "INSERT INTO notes (id, body) VALUES (1, NULL)",
+        "UPDATE api_keys SET note = @note WHERE id = 1 THEN RETURN id",
+    ] {
+        gsql_with(true, sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+    }
+}
+
+#[test]
+fn mutation_null_cells_and_omitted_columns_refused_only_without_null_filtered() {
+    use mutation::Operation::{Insert, InsertOrUpdate, Replace, Update};
+    type Operation = fn(mutation::Write) -> mutation::Operation;
+    let operations: [(&str, Operation); 4] =
+        [("insert", Insert), ("update", Update), ("upsert", InsertOrUpdate), ("replace", Replace)];
+    for (name, operation) in operations {
+        // A NULL cell in the masked unique column.
+        let cells = || write("api_keys", &["id", "secret", "note"], vec![text("1"), null(), text("x")]);
+        if name == "insert" {
+            mutate(operation(cells())).unwrap();
+            assert_eq!(refused(mutate_with(true, operation(cells())), NyCode::MaskedExpression, "null cell").message(), NULL_EQUAL);
+        } else {
+            refused(mutate_with(true, operation(cells())), NyCode::MaskedExpression, name);
+        }
+        // The masked unique column left out: a new row gets NULL there; an
+        // Update leaves the stored value alone.
+        let omitted = || write("api_keys", &["id", "note"], vec![text("1"), text("x")]);
+        let filtered = mutate(operation(omitted()));
+        let equal = mutate_with(true, operation(omitted()));
+        match name {
+            "update" => {
+                filtered.unwrap();
+                equal.unwrap();
+            }
+            "replace" => {
+                // Replace deletes a row a plain child may reference by its masked column.
+                refused(filtered, NyCode::MaskedExpression, name);
+                refused(equal, NyCode::MaskedExpression, name);
+            }
+            _ => {
+                filtered.unwrap();
+                assert_eq!(refused(equal, NyCode::MaskedExpression, name).message(), NULL_EQUAL);
+            }
+        }
+        // A nullable masked key column left out.
+        if name != "update" {
+            let keyless = || write("vault", &["body"], vec![text("x")]);
+            if name != "replace" {
+                mutate(operation(keyless())).unwrap();
+            }
+            refused(mutate_with(true, operation(keyless())), NyCode::MaskedExpression, name);
+        }
+        mutate_with(true, operation(write("notes", &["id", "body"], vec![text("1"), null()]))).unwrap();
+    }
+}
+
+const VIA_GENERATED: &str = "column promos.code (read by generated column promos.code_lower) is covered by unique constraint promos_code_lower_key over masked column promos.code_lower; a chosen value would confirm guesses of stored values";
+const VIA_GENERATED_NULL: &str = "column promos.code (read by generated column promos.code_lower) is covered by unique constraint promos_code_lower_key over masked column promos.code_lower, which treats NULLs as equal; a NULL, DEFAULT or omitted value would confirm guesses of stored values";
+
+#[test]
+fn generated_columns_in_constraints_stand_for_the_columns_they_read() {
+    // A chosen value in the source of a generated column under a unique index.
+    for sql in [
+        "INSERT INTO promos (id, code) VALUES (1, 'guess')",
+        "INSERT INTO promos (id, code) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        "UPDATE promos SET code = $1 WHERE id = 1",
+    ] {
+        assert_eq!(refused(pg(sql), NyCode::MaskedExpression, sql).message(), VIA_GENERATED, "{sql}");
+    }
+    let guess = "INSERT INTO promos (id, code) VALUES (1, @guess)";
+    assert_eq!(refused(gsql(guess), NyCode::MaskedExpression, guess).message(), VIA_GENERATED);
+    let cells = || write("promos", &["id", "code"], vec![text("1"), text("guess")]);
+    assert_eq!(
+        refused(mutate(mutation::Operation::Insert(cells())), NyCode::MaskedExpression, "insert").message(),
+        VIA_GENERATED
+    );
+    // The same kind of source with no constraint on its generated column, and
+    // a plain source under a plain generated unique column, still write.
+    for sql in [
+        "INSERT INTO promos (id, alias, label) VALUES (1, 'x', 'y')",
+        "UPDATE promos SET alias = $1, label = $2 WHERE id = 1",
+    ] {
+        pg(sql).unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.code, e.message()));
+    }
+    gsql("INSERT INTO promos (id, alias, label) VALUES (1, @alias, @label)").unwrap();
+    mutate(mutation::Operation::Insert(write(
+        "promos",
+        &["id", "alias", "label"],
+        vec![text("1"), text("x"), text("y")],
+    )))
+    .unwrap();
+    // NULL, DEFAULT or an omitted source under a NULL-equal index on the
+    // generated column is refused; under NULLS DISTINCT it writes.
+    for sql in [
+        "INSERT INTO promos (id, code) VALUES (1, NULL)",
+        "INSERT INTO promos (id, code) VALUES (1, DEFAULT)",
+        "INSERT INTO promos (id, label) VALUES (1, 'x')",
+    ] {
+        pg(sql).unwrap_or_else(|e| panic!("NULLS DISTINCT {sql}: {:?} {}", e.code, e.message()));
+        assert_eq!(refused(pg_with(true, sql), NyCode::MaskedExpression, sql).message(), VIA_GENERATED_NULL, "{sql}");
+    }
+    let null_guess = "INSERT INTO promos (id, code) VALUES (1, NULL)";
+    gsql(null_guess).unwrap();
+    assert_eq!(refused(gsql_with(true, null_guess), NyCode::MaskedExpression, null_guess).message(), VIA_GENERATED_NULL);
+    let null_cell = || write("promos", &["id", "code", "alias", "label"], vec![text("1"), null(), text("x"), text("y")]);
+    mutate(mutation::Operation::Insert(null_cell())).unwrap();
+    assert_eq!(
+        refused(mutate_with(true, mutation::Operation::Insert(null_cell())), NyCode::MaskedExpression, "null cell").message(),
+        VIA_GENERATED_NULL
+    );
+}

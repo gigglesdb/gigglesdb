@@ -888,6 +888,7 @@ impl Hub {
             let warnings = crate::policy::validate::validate_document(doc, snapshot, &records).map_err(crate::serve::errors)?;
             let mut policy = crate::policy::validate::served_dependents(doc, snapshot, &records).map_err(crate::serve::errors)?;
             policy.retired_domains = route_snapshot.map(|r| r.retired.iter().cloned().collect()).unwrap_or_default();
+            let warnings = warnings.into_iter().chain(crate::policy::validate::constraint_warnings(&policy, snapshot));
             for warning in warnings { eprintln!("serve: policy warning: {}", warning.message.replace(['\r', '\n'], " ")); }
             return Ok((Arc::new(policy), None));
         }
@@ -922,6 +923,7 @@ impl Hub {
         if let Some(store) = store.as_ref() {
             policy.retired_domains = bindings::load_retired(store.as_ref(), route).map_err(CompileError::binding)?;
         }
+        let warnings = warnings.into_iter().chain(crate::policy::validate::constraint_warnings(&policy, snapshot));
         for warning in warnings {
             eprintln!("serve: policy warning: {}", warning.message.replace(['\r', '\n'], " "));
         }

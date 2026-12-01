@@ -4,6 +4,8 @@ use crate::{error::NyCode, policy::DomainName, schema::ColumnRef, value::ColumnT
 pub mod check;
 /// Statement rewrite planning.
 pub mod rewrite;
+#[cfg(test)]
+mod constraint_tests;
 /// Information-flow label of a value or expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Label {
@@ -162,6 +164,29 @@ pub struct WriteTarget {
     pub label: Label,
     /// Value.
     pub value: ValueSource,
+    /// Whether the write replaces a value of an existing row (UPDATE SET,
+    /// ON CONFLICT DO UPDATE SET, and update, upsert or replace mutations),
+    /// rather than only filling a new row.
+    pub replaces: bool,
+}
+
+/// Columns of `relation` that an inserted row listing only `listed` gets no
+/// value for, except generated columns, which the caller never writes.
+pub(crate) fn omitted_columns(
+    relation: &crate::schema::Relation,
+    listed: &[ColumnRef],
+) -> Vec<ColumnRef> {
+    relation
+        .columns
+        .iter()
+        .filter(|c| c.generated.is_none())
+        .map(|c| ColumnRef {
+            schema: relation.schema.clone(),
+            table: relation.name.clone(),
+            column: c.name.clone(),
+        })
+        .filter(|c| !listed.contains(c))
+        .collect()
 }
 
 /// Statement kind.
@@ -230,6 +255,14 @@ pub struct ResolvedStatement {
     pub uses: Vec<ColumnUse>, // every use of a Blind/Masked/Tainted value, anywhere in the statement
     /// Writes.
     pub writes: Vec<WriteTarget>,
+    /// Schema and name of the table this statement deletes rows from (DELETE,
+    /// and Delete or Replace mutations), checked against foreign keys that
+    /// reference it.
+    pub deletes_from: Option<(String, String)>,
+    /// Columns of a row this statement inserts that it gives no value
+    /// (left out of the column list, so filled with their defaults);
+    /// generated columns are not listed.
+    pub omits: Vec<ColumnRef>,
     /// Param count.
     pub param_count: u32,
     /// Parameters used outside direct blind equality/write counterparts; casts to the column type stay direct.

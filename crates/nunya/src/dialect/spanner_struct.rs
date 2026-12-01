@@ -89,6 +89,8 @@ fn empty(kind: StatementKind) -> Lowered {
             outputs: vec![],
             uses: vec![],
             writes: vec![],
+            deletes_from: None,
+            omits: vec![],
             param_count: 0,
             plain_params: vec![],
             source_span: Span { start: 0, end: 0 },
@@ -230,6 +232,7 @@ pub fn lower_mutation(
         Some(mutation::Operation::Delete(d)) => {
             let table = table(snapshot, &d.table)?;
             let mut out = empty(StatementKind::Delete);
+            out.stmt.deletes_from = Some((table.schema.clone(), table.name.clone()));
             keys(
                 &mut out,
                 d.key_set.as_ref().ok_or_else(refuse)?,
@@ -248,6 +251,19 @@ pub fn lower_mutation(
         .map(|name| column(table, name))
         .collect::<Result<Vec<_>, _>>()?;
     let mut out = empty(kind);
+    // Insert, InsertOrUpdate and Replace may insert a new row, which fills the
+    // columns the mutation leaves out with their defaults.
+    if out.stmt.kind == StatementKind::Insert {
+        let listed: Vec<ColumnRef> = columns.iter().map(|c| reference(table, c)).collect();
+        out.stmt.omits = crate::ir::omitted_columns(table, &listed);
+    }
+    // Replace deletes the existing row before inserting its new values.
+    if matches!(m.operation, Some(mutation::Operation::Replace(_))) {
+        out.stmt.deletes_from = Some((table.schema.clone(), table.name.clone()));
+    }
+    // Every operation but Insert may change an existing row's values, except
+    // its key columns, which only identify the row.
+    let may_replace = !matches!(m.operation, Some(mutation::Operation::Insert(_)));
     for (row, values) in write.values.iter().enumerate() {
         if values.values.len() != columns.len() {
             return Err(refuse());
@@ -255,14 +271,30 @@ pub fn lower_mutation(
         for (column_index, col) in columns.iter().enumerate() {
             let column = reference(table, col);
             let label = label(policy, &column);
-            let value = out.param(ValuePosition::MutationValue {
-                row,
-                column: column_index,
-            })?;
-            if !matches!(label, Label::Blind(_)) {
-                out.stmt.plain_params.push(out.stmt.param_count);
-            }
+            // A NULL cell carries nothing the caller chose and needs no decryption.
+            let null = matches!(
+                values.values[column_index].kind,
+                Some(prost_types::value::Kind::NullValue(_))
+            );
+            let value = if null {
+                ValueSource::Null
+            } else {
+                let value = out.param(ValuePosition::MutationValue {
+                    row,
+                    column: column_index,
+                })?;
+                if !matches!(label, Label::Blind(_)) {
+                    out.stmt.plain_params.push(out.stmt.param_count);
+                }
+                value
+            };
+            let replaces = may_replace
+                && !table
+                    .primary_key
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(&col.name));
             out.stmt.writes.push(WriteTarget {
+                replaces,
                 column,
                 label,
                 value,

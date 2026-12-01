@@ -24,7 +24,9 @@ impl State<'_> {
                     return Err(refuse());
                 }
                 self.statement.kind = StatementKind::Delete;
-                let target = self.write_scope(s.relation.as_ref().ok_or_else(refuse)?)?;
+                let relation = s.relation.as_ref().ok_or_else(refuse)?;
+                let target = self.write_scope(relation)?;
+                self.statement.deletes_from = Some(self.write_relation(relation)?);
                 let mut scope = target.clone();
                 for n in &s.using_clause {
                     scope.extend(self.bind_from_item(n)?);
@@ -35,7 +37,8 @@ impl State<'_> {
             _ => Err(refuse()),
         }
     }
-    fn write_scope(&mut self, r: &p::RangeVar) -> Result<scope::Scope> {
+    /// Schema and name of the physical table a mutation targets.
+    fn write_relation(&self, r: &p::RangeVar) -> Result<(String, String)> {
         if !r.catalogname.is_empty() {
             return Err(refuse());
         }
@@ -49,9 +52,13 @@ impl State<'_> {
         if relation.kind != RelationKind::Table {
             return Err(refuse());
         }
+        Ok((relation.schema.clone(), relation.name.clone()))
+    }
+    fn write_scope(&mut self, r: &p::RangeVar) -> Result<scope::Scope> {
+        let (schema, _) = self.write_relation(r)?;
         // Qualifying the physical relation prevents a CTE from shadowing the write target.
         let mut r = r.clone();
-        r.schemaname = relation.schema.clone();
+        r.schemaname = schema;
         self.bind_from_item(&p::Node {
             node: Some(NodeEnum::RangeVar(r)),
         })
@@ -103,6 +110,7 @@ impl State<'_> {
             e.value
         };
         self.statement.writes.push(WriteTarget {
+            replaces: context == Context::SetClause,
             column: column.source.ok_or_else(refuse)?,
             label: column.label,
             value,
@@ -213,6 +221,21 @@ impl State<'_> {
             }
             columns
         };
+        let snapshot = self.snapshot;
+        let (schema, name) = self.write_relation(s.relation.as_ref().ok_or_else(refuse)?)?;
+        let relation = snapshot
+            .resolve_relation(Some(&schema), &name)
+            .ok_or_else(refuse)?;
+        // DEFAULT VALUES gives no column a value.
+        let listed = if s.select_stmt.is_some() {
+            columns
+                .iter()
+                .map(|c| c.source.clone().ok_or_else(refuse))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![]
+        };
+        self.statement.omits = crate::ir::omitted_columns(relation, &listed);
         if let Some(n) = &s.select_stmt {
             let query = match node(n)? {
                 NodeEnum::SelectStmt(s) => s,
@@ -254,6 +277,7 @@ impl State<'_> {
                 }
                 for (column, output) in columns.iter().zip(outputs) {
                     self.statement.writes.push(WriteTarget {
+                        replaces: false,
                         column: column.source.clone().ok_or_else(refuse)?,
                         label: column.label.clone(),
                         value: output.source.map_or(

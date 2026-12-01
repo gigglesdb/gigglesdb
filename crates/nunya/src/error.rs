@@ -99,15 +99,35 @@ pub struct Refusal {
     pub code: NyCode,
     /// Static, data-free reason. Only explicitly public messages reach agents.
     pub reason: &'static str,
+    /// Public names-only message (schema, table, column and constraint names,
+    /// never values) that replaces the code's fixed message.
+    pub detail: Option<String>,
 }
 impl Refusal {
     /// Construct a refusal using a data-free static hint.
     pub fn new(code: NyCode, reason: &'static str) -> Self {
-        Self { code, reason }
+        Self { code, reason, detail: None }
+    }
+
+    /// Construct a refusal whose public message is a names-only detail.
+    pub fn with_detail(code: NyCode, reason: &'static str, detail: String) -> Self {
+        Self { code, reason, detail: Some(detail) }
     }
 
     /// Return the fixed public message, including allowlisted policy details.
-    pub(crate) fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> &str {
+        match &self.detail {
+            Some(detail) => detail,
+            None => self.fixed_message(),
+        }
+    }
+
+    /// The same refusal carrying its public message as its reason.
+    pub(crate) fn public(&self) -> Refusal {
+        Refusal { code: self.code, reason: self.fixed_message(), detail: self.detail.clone() }
+    }
+
+    fn fixed_message(&self) -> &'static str {
         match (self.code, self.reason) {
             (
                 NyCode::MaskedExpression,
@@ -147,6 +167,15 @@ mod tests {
             NyCode::WriteOutcomeUnknown.message(),
             "write outcome unknown"
         );
+    }
+    #[test]
+    fn names_only_detail_replaces_the_fixed_message() {
+        let refusal = Refusal::with_detail(NyCode::MaskedExpression, "internal", "column t.c is covered".into());
+        assert_eq!(refusal.message(), "column t.c is covered");
+        assert_eq!(refusal.to_string(), "column t.c is covered");
+        let public = refusal.public();
+        assert_eq!(public.reason, NyCode::MaskedExpression.message());
+        assert_eq!(public.message(), "column t.c is covered");
     }
     #[test]
     fn display_omits_internal_hint() {

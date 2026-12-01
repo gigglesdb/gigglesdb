@@ -134,12 +134,13 @@ async fn validate(path: &Path) -> Result<(), Vec<String>> {
         let snapshot = crate::serve::snapshot(&schema.client, &cfg)
             .await
             .map_err(|e| vec![e.to_string()])?;
-        crate::policy::validate::check_route(doc, &snapshot).map_err(|errors| {
+        let warnings = crate::policy::validate::check_route(doc, &snapshot).map_err(|errors| {
             errors
                 .into_iter()
                 .map(|e| e.to_string())
                 .collect::<Vec<_>>()
         })?;
+        print_warnings(&warnings);
     }
     if let (Some(section), Some(doc)) = (&cfg.spanner_native, &spanner_policy) {
         let upstream = crate::spanner_serve::resolve_upstream(section).map_err(|e| vec![e])?;
@@ -150,14 +151,21 @@ async fn validate(path: &Path) -> Result<(), Vec<String>> {
         let snapshot = crate::schema::spanner_gsql::load_gsql_snapshot(&runner, 0)
             .await
             .map_err(|_| vec!["spanner: catalog unavailable".into()])?;
-        crate::policy::validate::check_route(doc, &snapshot).map_err(|errors| {
+        let warnings = crate::policy::validate::check_route(doc, &snapshot).map_err(|errors| {
             errors
                 .into_iter()
                 .map(|e| e.to_string())
                 .collect::<Vec<_>>()
         })?;
+        print_warnings(&warnings);
     }
     Ok(())
+}
+/// Print names-only policy warnings to standard error.
+fn print_warnings(warnings: &[crate::policy::validate::PolicyWarning]) {
+    for warning in warnings {
+        eprintln!("policy warning: {}", warning.message.replace(['\r', '\n'], " "));
+    }
 }
 fn runtime_validate(path: &Path) -> Result<(), Vec<String>> {
     tokio::runtime::Runtime::new()

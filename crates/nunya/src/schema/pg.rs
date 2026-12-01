@@ -1,6 +1,7 @@
 //! PostgreSQL catalog snapshot loading.
 use super::{
-    Column, ColumnId, ColumnRef, DependentKind, DependentObject, Relation, RelationKind, Snapshot,
+    Column, ColumnId, ColumnRef, ConstraintCoverage, ConstraintKind, DependentKind,
+    DependentObject, Relation, RelationKind, Snapshot,
 };
 use crate::{
     error::{NyCode, Refusal},
@@ -44,6 +45,29 @@ const VIEW_READS: &str = "SELECT DISTINCT n.nspname::text,c.relname::text,a.attn
 // itself in PostgreSQL 12+, on its pg_attrdef row for defaults). A whole-row
 // reference (refobjsubid 0) reads every column.
 const GENERATED_READS: &str = "SELECT DISTINCT g.attname::text,a.attname::text FROM pg_catalog.pg_attribute g JOIN pg_catalog.pg_attrdef ad ON ad.adrelid=g.attrelid AND ad.adnum=g.attnum JOIN pg_catalog.pg_depend d ON d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=g.attrelid AND ((d.classid='pg_catalog.pg_attrdef'::regclass AND d.objid=ad.oid) OR (d.classid='pg_catalog.pg_class'::regclass AND d.objid=g.attrelid AND d.objsubid=g.attnum)) JOIN pg_catalog.pg_attribute a ON a.attrelid=g.attrelid AND a.attnum>0 AND NOT a.attisdropped AND (d.refobjsubid=0 OR a.attnum=d.refobjsubid) WHERE g.attrelid=$1 AND g.attnum>0 AND NOT g.attisdropped AND g.attgenerated<>'' AND a.attnum<>g.attnum ORDER BY 1,2";
+// Constraints of a relation (and foreign keys referencing it) plus unique
+// indexes that back no constraint. Each row: name, kind (p, u, f, c, x, or i for
+// an index), relation schema, relation, its columns, referenced schema,
+// referenced relation, referenced columns, whether an expression or predicate
+// makes the column list inexact, the relation columns the backing index
+// depends on (a whole-row dependency reads every column), and whether the
+// backing index treats NULLs as equal (NULLS NOT DISTINCT; NULL when none).
+macro_rules! constraints_query {
+    ($nulls_not_distinct:literal) => {
+        concat!(
+            "SELECT c.conname::text,c.contype::text,cn.nspname::text,cc.relname::text,ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n,o) JOIN pg_catalog.pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.n ORDER BY k.o),fn.nspname::text,fc.relname::text,ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n,o) JOIN pg_catalog.pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.n ORDER BY k.o),COALESCE(0=ANY(c.conkey),false) OR COALESCE(i.indexprs IS NOT NULL OR i.indpred IS NOT NULL,false),ARRAY(SELECT DISTINCT a.attname::text FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_attribute a ON a.attrelid=d.refobjid AND a.attnum>0 AND NOT a.attisdropped AND (d.refobjsubid=0 OR a.attnum=d.refobjsubid) WHERE c.contype IN ('p','u','x') AND d.classid='pg_catalog.pg_class'::regclass AND d.objid=c.conindid AND d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=c.conrelid ORDER BY 1),",
+            $nulls_not_distinct,
+            " FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class cc ON cc.oid=c.conrelid JOIN pg_catalog.pg_namespace cn ON cn.oid=cc.relnamespace LEFT JOIN pg_catalog.pg_class fc ON fc.oid=c.confrelid LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid=fc.relnamespace LEFT JOIN pg_catalog.pg_index i ON c.contype IN ('p','u','x') AND i.indexrelid=c.conindid WHERE c.contype IN ('p','u','f','c','x') AND (c.conrelid=$1 OR (c.contype='f' AND c.confrelid=$1)) UNION ALL SELECT ic.relname::text,'i',n.nspname::text,t.relname::text,ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(n,o) JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.n WHERE k.o<=i.indnkeyatts ORDER BY k.o),NULL,NULL,ARRAY[]::text[],i.indexprs IS NOT NULL OR i.indpred IS NOT NULL,ARRAY(SELECT DISTINCT a.attname::text FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_attribute a ON a.attrelid=d.refobjid AND a.attnum>0 AND NOT a.attisdropped AND (d.refobjsubid=0 OR a.attnum=d.refobjsubid) WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=i.indexrelid AND d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=i.indrelid ORDER BY 1),",
+            $nulls_not_distinct,
+            " FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ic ON ic.oid=i.indexrelid JOIN pg_catalog.pg_class t ON t.oid=i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace WHERE i.indrelid=$1 AND i.indisunique AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint x WHERE x.conindid=i.indexrelid AND x.conrelid=i.indrelid AND x.contype IN ('p','u','x')) ORDER BY 1,2"
+        )
+    };
+}
+const CONSTRAINTS: &str = constraints_query!("i.indnullsnotdistinct");
+// Before PostgreSQL 15 every unique index treats NULLs as distinct.
+const CONSTRAINTS_PRE15: &str = constraints_query!("false");
+// pg_index.indnullsnotdistinct exists from PostgreSQL 15.
+const HAS_NULLS_NOT_DISTINCT: &str = "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_index'::regclass AND attname='indnullsnotdistinct' AND NOT attisdropped)";
 const ROUTINES: &str = "SELECT p.proname::text FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=ANY($1::text[]) UNION SELECT o.oprname::text FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace n ON n.oid=o.oprnamespace WHERE n.nspname=ANY($1::text[]) ORDER BY 1";
 /// Capture a consistent snapshot; the supplied client must be idle and exclusively used.
 pub async fn load_pg_snapshot(
@@ -70,6 +94,17 @@ pub async fn load_pg_snapshot(
         let mut column_ids = std::collections::BTreeMap::new();
         let mut relations = Vec::new();
         let mut dependents = Vec::new();
+        let mut constraints = Vec::new();
+        let has_nulls_not_distinct = client
+            .query_one(HAS_NULLS_NOT_DISTINCT, &[])
+            .await
+            .map_err(|_| unavailable())
+            .and_then(|r| get::<bool>(&r, 0))?;
+        let constraints_sql = if has_nulls_not_distinct {
+            CONSTRAINTS
+        } else {
+            CONSTRAINTS_PRE15
+        };
         for row in client
             .query(RELATIONS, &[&schemas])
             .await
@@ -179,6 +214,17 @@ pub async fn load_pg_snapshot(
                     writes_table: None,
                 });
             }
+            if kind == RelationKind::Table {
+                let rows = client
+                    .query(constraints_sql, &[&oid])
+                    .await
+                    .map_err(|_| unavailable())?
+                    .iter()
+                    .map(constraint_row)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let names: Vec<_> = columns.iter().map(|c| c.name.clone()).collect();
+                constraints.extend(pg_coverage(&schema, &name, &names, &rows)?);
+            }
             let primary_key = client
                 .query(PRIMARY_KEY, &[&oid])
                 .await
@@ -205,6 +251,7 @@ pub async fn load_pg_snapshot(
         Ok(
             Snapshot::new(relations, dependents, opts.search_path.clone(), now_unix_ms)
                 .with_column_ids(column_ids)
+                .with_constraints(constraints)
                 .with_user_routines(routines)
                 .with_captured_schemas(schemas),
         )
@@ -216,6 +263,129 @@ pub async fn load_pg_snapshot(
         .map_err(|_| unavailable())?;
     rollback.armed = false;
     result
+}
+/// One row of the constraint query.
+#[derive(Debug, Clone, PartialEq)]
+struct ConstraintRow {
+    name: String,
+    kind: String,
+    schema: String,
+    table: String,
+    columns: Vec<String>,
+    referenced: Option<(String, String)>,
+    referenced_columns: Vec<String>,
+    inexact: bool,
+    depends: Vec<String>,
+    /// NULLS NOT DISTINCT on the backing index; `None` when unreadable.
+    nulls_not_distinct: Option<bool>,
+}
+fn constraint_row(r: &Row) -> Result<ConstraintRow, Refusal> {
+    let referenced = match (get::<Option<String>>(r, 5)?, get::<Option<String>>(r, 6)?) {
+        (Some(schema), Some(table)) => Some((schema, table)),
+        (None, None) => None,
+        _ => return Err(unavailable()),
+    };
+    Ok(ConstraintRow {
+        name: get(r, 0)?,
+        kind: get(r, 1)?,
+        schema: get(r, 2)?,
+        table: get(r, 3)?,
+        columns: get(r, 4)?,
+        referenced,
+        referenced_columns: get(r, 7)?,
+        inexact: get(r, 8)?,
+        depends: get(r, 9)?,
+        nulls_not_distinct: get(r, 10)?,
+    })
+}
+/// Map constraint rows to the coverage of one relation. An expression or
+/// partial index covers every column it depends on, or the whole table when
+/// that is unknown; an unknown constraint kind fails closed.
+fn pg_coverage(
+    schema: &str,
+    table: &str,
+    all_columns: &[String],
+    rows: &[ConstraintRow],
+) -> Result<Vec<ConstraintCoverage>, Refusal> {
+    let refs = |schema: &str, table: &str, columns: &[String]| -> Vec<ColumnRef> {
+        columns
+            .iter()
+            .map(|column| ColumnRef {
+                schema: schema.into(),
+                table: table.into(),
+                column: column.clone(),
+            })
+            .collect()
+    };
+    let mut out = vec![];
+    for row in rows {
+        let kind = match row.kind.as_str() {
+            "p" => ConstraintKind::PrimaryKey,
+            "u" | "i" => ConstraintKind::Unique,
+            "f" => ConstraintKind::FkReferencing,
+            "c" => ConstraintKind::Check,
+            "x" => ConstraintKind::Exclusion,
+            _ => return Err(unavailable()),
+        };
+        if kind == ConstraintKind::FkReferencing {
+            let (parent_schema, parent_table) = row.referenced.clone().ok_or_else(unavailable)?;
+            if row.columns.is_empty() || row.referenced_columns.is_empty() {
+                return Err(unavailable());
+            }
+            if parent_schema == schema && parent_table == table {
+                out.push(ConstraintCoverage {
+                    schema: schema.into(),
+                    table: table.into(),
+                    kind: ConstraintKind::FkReferenced,
+                    name: row.name.clone(),
+                    columns: row.referenced_columns.clone(),
+                    other: refs(&row.schema, &row.table, &row.columns),
+                    inexact: false,
+                    nulls_equal: false,
+                });
+            }
+            if row.schema == schema && row.table == table {
+                out.push(ConstraintCoverage {
+                    schema: schema.into(),
+                    table: table.into(),
+                    kind,
+                    name: row.name.clone(),
+                    columns: row.columns.clone(),
+                    other: refs(&parent_schema, &parent_table, &row.referenced_columns),
+                    inexact: false,
+                    nulls_equal: false,
+                });
+            }
+            continue;
+        }
+        if row.schema != schema || row.table != table {
+            return Err(unavailable());
+        }
+        let mut columns = row.columns.clone();
+        if row.inexact {
+            columns.extend(row.depends.iter().cloned());
+            if columns.is_empty() {
+                columns = all_columns.to_vec();
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            columns.retain(|c| seen.insert(c.clone()));
+        }
+        // Primary-key columns are NOT NULL; a unique constraint or index whose
+        // NULLS NOT DISTINCT flag is unreadable fails closed as NULL-equal.
+        let nulls_equal =
+            kind == ConstraintKind::Unique && row.nulls_not_distinct.unwrap_or(true);
+        out.push(ConstraintCoverage {
+            schema: schema.into(),
+            table: table.into(),
+            kind,
+            name: row.name.clone(),
+            columns,
+            other: vec![],
+            inexact: row.inexact,
+            nulls_equal,
+        });
+    }
+    Ok(out)
 }
 /// Record each generated column with exactly the columns `pg_depend` says it reads.
 fn generated_dependents(
@@ -435,6 +605,97 @@ pub(crate) mod tests {
         for part in ["pg_catalog.pg_depend", "attgenerated", "refobjsubid=0", "a.attnum<>g.attnum"] {
             assert!(GENERATED_READS.contains(part), "{part}");
         }
+    }
+    fn constraint(name: &str, kind: &str, table: &str, columns: &[&str]) -> ConstraintRow {
+        ConstraintRow {
+            name: name.into(),
+            kind: kind.into(),
+            schema: "public".into(),
+            table: table.into(),
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            referenced: None,
+            referenced_columns: vec![],
+            inexact: false,
+            depends: vec![],
+            nulls_not_distinct: (kind != "f" && kind != "c").then_some(false),
+        }
+    }
+    #[test]
+    fn constraint_rows_map_every_kind_and_side() {
+        let all: Vec<String> = ["id", "secret", "owner", "note"].map(str::to_owned).into();
+        let mut lower = constraint("api_keys_lower", "i", "api_keys", &[]);
+        lower.inexact = true;
+        lower.depends = vec!["secret".into()];
+        let mut opaque = constraint("api_keys_opaque", "i", "api_keys", &[]);
+        opaque.inexact = true;
+        let mut partial = constraint("api_keys_partial", "i", "api_keys", &["owner"]);
+        partial.inexact = true;
+        partial.depends = vec!["note".into(), "owner".into()];
+        let mut child = constraint("grants_key_fkey", "f", "grants", &["key_id"]);
+        child.referenced = Some(("public".into(), "api_keys".into()));
+        child.referenced_columns = vec!["id".into()];
+        let mut own = constraint("api_keys_parent_fkey", "f", "api_keys", &["owner"]);
+        own.referenced = Some(("other".into(), "owners".into()));
+        own.referenced_columns = vec!["name".into()];
+        let rows = [
+            constraint("api_keys_pkey", "p", "api_keys", &["id"]),
+            constraint("api_keys_owner_note_key", "u", "api_keys", &["owner", "note"]),
+            constraint("api_keys_note_check", "c", "api_keys", &["note"]),
+            constraint("api_keys_excl", "x", "api_keys", &["owner", "note"]),
+            lower, opaque, partial, child, own,
+        ];
+        let found = pg_coverage("public", "api_keys", &all, &rows).unwrap();
+        let summary: Vec<_> = found
+            .iter()
+            .map(|c| (c.name.as_str(), c.kind, c.columns.join(","), c.inexact, c.other.iter().map(|o| format!("{}.{}.{}", o.schema, o.table, o.column)).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(summary, [
+            ("api_keys_pkey", ConstraintKind::PrimaryKey, "id".to_owned(), false, vec![]),
+            ("api_keys_owner_note_key", ConstraintKind::Unique, "owner,note".to_owned(), false, vec![]),
+            ("api_keys_note_check", ConstraintKind::Check, "note".to_owned(), false, vec![]),
+            ("api_keys_excl", ConstraintKind::Exclusion, "owner,note".to_owned(), false, vec![]),
+            ("api_keys_lower", ConstraintKind::Unique, "secret".to_owned(), true, vec![]),
+            ("api_keys_opaque", ConstraintKind::Unique, "id,secret,owner,note".to_owned(), true, vec![]),
+            ("api_keys_partial", ConstraintKind::Unique, "owner,note".to_owned(), true, vec![]),
+            ("grants_key_fkey", ConstraintKind::FkReferenced, "id".to_owned(), false, vec!["public.grants.key_id".to_owned()]),
+            ("api_keys_parent_fkey", ConstraintKind::FkReferencing, "owner".to_owned(), false, vec!["other.owners.name".to_owned()]),
+        ]);
+        let mut unknown = constraint("trigger", "t", "api_keys", &["id"]);
+        assert_eq!(pg_coverage("public", "api_keys", &all, &[unknown.clone()]).unwrap_err().code, NyCode::SchemaStale);
+        unknown.kind = "f".into();
+        assert_eq!(pg_coverage("public", "api_keys", &all, &[unknown]).unwrap_err().code, NyCode::SchemaStale);
+        for part in ["pg_catalog.pg_constraint", "contype IN ('p','u','f','c','x')", "c.confrelid=$1", "i.indisunique", "indpred", "indexprs", "refobjsubid=0"] {
+            assert!(CONSTRAINTS.contains(part), "{part}");
+            assert!(CONSTRAINTS_PRE15.contains(part), "{part}");
+        }
+    }
+    #[test]
+    fn nulls_not_distinct_maps_to_null_equal_and_fails_closed() {
+        let all: Vec<String> = ["id", "secret"].map(str::to_owned).into();
+        let mut rows = vec![];
+        for (name, kind, flag) in [
+            ("distinct_key", "u", Some(false)),
+            ("not_distinct_key", "u", Some(true)),
+            ("unreadable_key", "u", None),
+            ("distinct_index", "i", Some(false)),
+            ("not_distinct_index", "i", Some(true)),
+            ("unreadable_index", "i", None),
+            ("pkey", "p", Some(true)),
+            ("check", "c", None),
+            ("excl", "x", Some(true)),
+        ] {
+            let mut row = constraint(name, kind, "api_keys", &["secret"]);
+            row.nulls_not_distinct = flag;
+            rows.push(row);
+        }
+        let found = pg_coverage("public", "api_keys", &all, &rows).unwrap();
+        let equal: Vec<_> = found.iter().filter(|c| c.nulls_equal).map(|c| c.name.as_str()).collect();
+        assert_eq!(equal, ["not_distinct_key", "unreadable_key", "not_distinct_index", "unreadable_index"]);
+        // Both arms of the query read the flag, from the backing index only.
+        assert_eq!(CONSTRAINTS.matches("i.indnullsnotdistinct").count(), 2);
+        assert!(!CONSTRAINTS_PRE15.contains("indnullsnotdistinct"));
+        assert_eq!(CONSTRAINTS_PRE15.matches(",false FROM").count(), 2);
+        assert!(HAS_NULLS_NOT_DISTINCT.contains("attname='indnullsnotdistinct'"));
     }
     #[test]
     fn loader_maps_enum_array() {

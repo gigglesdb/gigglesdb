@@ -631,10 +631,17 @@ impl State<'_> {
         if !matches!(o.ir.label, Label::Blind(_)) || !matches!(e.value, ValueSource::Param(_)) {
             self.plain.extend(e.params)
         }
+        // A bare NULL is nothing the caller chose; constraint checks rely on it.
+        let value = if matches!(n, a::Expr::Value(a::Value::Null)) {
+            ValueSource::Null
+        } else {
+            e.value
+        };
         self.stmt.writes.push(WriteTarget {
+            replaces: c == Context::SetClause,
             column: o.ir.source.ok_or_else(refuse)?,
             label: o.ir.label,
-            value: e.value,
+            value,
         });
         Ok(())
     }
@@ -776,7 +783,8 @@ impl State<'_> {
                 if r.kind != RelationKind::Table {
                     return Err(refuse());
                 }
-                let scope = Self::bind(self.table_outputs(&r), r.schema, r.name, None)?;
+                let scope =
+                    Self::bind(self.table_outputs(&r), r.schema.clone(), r.name.clone(), None)?;
                 let columns = if i.columns.is_empty() {
                     scope.iter().map(|b| b.output.clone()).collect()
                 } else {
@@ -790,6 +798,11 @@ impl State<'_> {
                     }
                     cols
                 };
+                let listed = columns
+                    .iter()
+                    .map(|c| c.ir.source.clone().ok_or_else(refuse))
+                    .collect::<Result<Vec<_>>>()?;
+                self.stmt.omits = crate::ir::omitted_columns(&r, &listed);
                 let q = i.source.as_ref().ok_or_else(refuse)?;
                 if let a::SetExpr::Values(v) = q.body.as_ref() {
                     if q.with.is_some()
@@ -826,6 +839,7 @@ impl State<'_> {
                     for (o, v) in columns.into_iter().zip(os) {
                         let e = expr::Expr::column(v);
                         self.stmt.writes.push(WriteTarget {
+                            replaces: false,
                             column: o.ir.source.ok_or_else(refuse)?,
                             label: o.ir.label,
                             value: e.value,
@@ -881,6 +895,12 @@ impl State<'_> {
                     return Err(refuse());
                 }
                 let scope = self.write_scope(&ts[0].relation)?;
+                if let a::TableFactor::Table { name, .. } = &ts[0].relation {
+                    let r = self.relation(name)?;
+                    self.stmt.deletes_from = Some((r.schema, r.name));
+                } else {
+                    return Err(refuse());
+                }
                 if let Some(e) = &d.selection {
                     self.root(e, &scope, Context::Where, UseKind::Comparison)?;
                 }

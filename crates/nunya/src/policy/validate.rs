@@ -330,9 +330,39 @@ pub fn served_dependents(
 /// freshly allocated bindings.
 pub fn check_route(doc: &PolicyDocument, snapshot: &Snapshot) -> Result<Vec<PolicyWarning>, Vec<PolicyError>> {
     let none = super::bindings::RouteBindings::default();
-    let warnings = validate_document(doc, snapshot, &none)?;
-    served_dependents(doc, snapshot, &super::bindings::project_fresh(doc, snapshot))?;
+    let mut warnings = validate_document(doc, snapshot, &none)?;
+    let policy = served_dependents(doc, snapshot, &super::bindings::project_fresh(doc, snapshot))?;
+    warnings.extend(constraint_warnings(&policy, snapshot));
     Ok(warnings)
+}
+
+/// Names-only warnings for masked and blind columns whose writes Nunya
+/// restricts because a constraint would compare a written value with stored
+/// protected values.
+pub fn constraint_warnings(policy: &Policy, snapshot: &Snapshot) -> Vec<PolicyWarning> {
+    crate::ir::check::restricted_columns(policy, snapshot)
+        .into_iter()
+        .map(|r| {
+            let (treatment, refused) = if r.nulls_refused {
+                (
+                    "masked",
+                    "every write to it is refused, including NULL, DEFAULT and leaving it out, because the constraint treats NULLs as equal",
+                )
+            } else if r.masked {
+                ("masked", "writes other than NULL or DEFAULT are refused")
+            } else {
+                ("blind", "token writes to it are refused")
+            };
+            PolicyWarning {
+                message: format!(
+                    "{treatment} column {} is covered by {} constraint {}; {refused}",
+                    column_name(&r.column),
+                    r.constraint.kind.word(),
+                    r.constraint.name,
+                ),
+            }
+        })
+        .collect()
 }
 
 /// A names-only advisory about a valid identity-anchored declaration.
@@ -993,6 +1023,52 @@ mod generated_tests {
         // A stricter rule than its reads is always accepted.
         doc.policy.columns.insert(coupons("code_lower"), Treatment::Masked { placeholder: None });
         assert!(check_route(&doc, &snapshot).is_ok());
+    }
+
+    #[test]
+    fn constrained_protected_columns_warn_by_name() {
+        use crate::schema::{ConstraintCoverage, ConstraintKind};
+        let constraint = |kind, name: &str, columns: &[&str], other: Vec<ColumnRef>| ConstraintCoverage {
+            schema: "public".into(),
+            table: "coupons".into(),
+            kind,
+            name: name.into(),
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            other,
+            inexact: false,
+            nulls_equal: false,
+        };
+        let snapshot = pg::tests::generated_snapshot().with_constraints(vec![
+            constraint(ConstraintKind::PrimaryKey, "coupons_pkey", &["id"], vec![]),
+            constraint(ConstraintKind::Unique, "coupons_code_key", &["code"], vec![]),
+            constraint(ConstraintKind::FkReferencing, "coupons_owner_fkey", &["code_lower"], vec![column("public", "people", "first_name")]),
+        ]);
+        let mut doc = default_doc();
+        doc.route_default = RouteDefault::Show;
+        doc.policy.columns.insert(coupons("code"), Treatment::Masked { placeholder: None });
+        let warnings: Vec<_> = check_route(&doc, &snapshot).unwrap().into_iter().map(|w| w.message).collect();
+        assert_eq!(warnings, [
+            "masked column public.coupons.code is covered by unique constraint coupons_code_key; writes other than NULL or DEFAULT are refused",
+            "masked column public.coupons.code_lower is covered by foreign key constraint coupons_owner_fkey; writes other than NULL or DEFAULT are refused",
+        ]);
+        // The default policy tokenizes each unlisted column in its own domain:
+        // a single-column key is a same-domain equality, a foreign key between
+        // two private domains is not, and code_lower stands for code, which it reads.
+        let warnings: Vec<_> = check_route(&default_doc(), &snapshot).unwrap().into_iter().map(|w| w.message).collect();
+        assert_eq!(warnings, [
+            "blind column public.coupons.code_lower is covered by foreign key constraint coupons_owner_fkey; token writes to it are refused",
+            "blind column public.coupons.code is covered by foreign key constraint coupons_owner_fkey; token writes to it are refused",
+        ]);
+        // A NULL-equal unique constraint refuses NULL too, and is the one named.
+        let mut equal = snapshot.constraints.clone();
+        for c in &mut equal {
+            c.nulls_equal = c.name == "coupons_code_key";
+        }
+        equal.push(constraint(ConstraintKind::Check, "coupons_a_check", &["code"], vec![]));
+        let snapshot = snapshot.with_constraints(equal);
+        let warnings: Vec<_> = check_route(&doc, &snapshot).unwrap().into_iter().map(|w| w.message).collect();
+        assert_eq!(warnings[0], "masked column public.coupons.code is covered by unique constraint coupons_code_key; every write to it is refused, including NULL, DEFAULT and leaving it out, because the constraint treats NULLs as equal");
+        assert_eq!(warnings.len(), 2);
     }
 
     #[test]

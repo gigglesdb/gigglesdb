@@ -2,6 +2,8 @@
 use crate::value::ColumnType;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+/// Constraint coverage assembled from Spanner information-schema rows.
+pub mod constraints;
 /// Column references of generated-column expressions.
 pub mod generated;
 /// Pg.
@@ -118,6 +120,96 @@ pub struct DependentObject {
     /// Qualified table written by this dependent object, if any.
     pub writes_table: Option<(String, String)>,
 }
+/// Kind of a database constraint or unique index that checks written values
+/// against stored values.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    /// Primary key.
+    PrimaryKey,
+    /// Unique constraint or unique index.
+    Unique,
+    /// The referencing (child) side of a foreign key.
+    FkReferencing,
+    /// The referenced (parent) side of a foreign key.
+    FkReferenced,
+    /// Check constraint.
+    Check,
+    /// Exclusion constraint.
+    Exclusion,
+}
+impl ConstraintKind {
+    /// Names-only word used in refusals and warnings.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::PrimaryKey => "primary key",
+            Self::Unique => "unique",
+            Self::FkReferencing | Self::FkReferenced => "foreign key",
+            Self::Check => "check",
+            Self::Exclusion => "exclusion",
+        }
+    }
+    /// Whether the constraint compares whole values for equality only.
+    pub fn is_equality(self) -> bool {
+        matches!(
+            self,
+            Self::PrimaryKey | Self::Unique | Self::FkReferencing | Self::FkReferenced
+        )
+    }
+    /// Whether this is either side of a foreign key.
+    pub fn is_foreign_key(self) -> bool {
+        matches!(self, Self::FkReferencing | Self::FkReferenced)
+    }
+}
+/// One constraint or unique index as it covers the columns of one relation.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct ConstraintCoverage {
+    /// Schema of the covered relation.
+    pub schema: String,
+    /// Covered relation.
+    pub table: String,
+    /// Kind.
+    pub kind: ConstraintKind,
+    /// Constraint or index name.
+    pub name: String,
+    /// Columns of this relation the constraint checks.
+    pub columns: Vec<String>,
+    /// For a foreign key, the columns on the other side; empty when they
+    /// could not be resolved, which is treated as protected.
+    pub other: Vec<ColumnRef>,
+    /// An expression or partial index, or a constraint whose exact columns
+    /// could not be resolved (its columns are then every column of the table).
+    pub inexact: bool,
+    /// For a primary key or unique constraint or index, whether it treats
+    /// NULLs as equal, so a stored NULL conflicts with a written NULL: Spanner
+    /// unique indexes without NULL_FILTERED and primary keys over nullable
+    /// columns, and PostgreSQL NULLS NOT DISTINCT. Unknown counts as equal.
+    #[serde(default = "nulls_equal_unknown")]
+    pub nulls_equal: bool,
+}
+fn nulls_equal_unknown() -> bool {
+    true
+}
+impl ConstraintCoverage {
+    /// Fully qualified columns of this relation the constraint checks.
+    pub fn column_refs(&self) -> impl Iterator<Item = ColumnRef> + '_ {
+        self.columns.iter().map(|column| ColumnRef {
+            schema: self.schema.clone(),
+            table: self.table.clone(),
+            column: column.clone(),
+        })
+    }
+    /// Whether the constraint checks the named column of its relation.
+    pub fn covers(&self, column: &ColumnRef) -> bool {
+        column.schema == self.schema
+            && column.table == self.table
+            && self.columns.contains(&column.column)
+    }
+}
 /// Snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
@@ -136,6 +228,10 @@ pub struct Snapshot {
     /// Exact schema names captured by the loader, when provenance is known.
     #[serde(default)]
     pub captured_schemas: Option<Vec<String>>,
+    /// Constraints and unique indexes that check written values against
+    /// stored values, sorted and deduplicated.
+    #[serde(default)]
+    pub constraints: Vec<ConstraintCoverage>,
     /// SHA-256 of canonical relations, dependents, routine names, and known column identities.
     pub fingerprint: [u8; 32],
     /// Snapshot capture time in milliseconds since the Unix epoch.
@@ -155,6 +251,7 @@ impl Snapshot {
             dependents,
             search_path,
             captured_schemas: None,
+            constraints: vec![],
             user_routines: vec![],
             fingerprint: [0; 32],
             taken_at_unix_ms,
@@ -182,6 +279,25 @@ impl Snapshot {
         self.recompute_fingerprint();
         self
     }
+    /// Attach constraint coverage and include it in the schema fingerprint.
+    pub fn with_constraints(mut self, mut constraints: Vec<ConstraintCoverage>) -> Snapshot {
+        for constraint in &mut constraints {
+            constraint.other.sort();
+            constraint.other.dedup();
+        }
+        constraints.sort();
+        constraints.dedup();
+        self.constraints = constraints;
+        self.recompute_fingerprint();
+        self
+    }
+    /// Constraints covering a fully qualified column.
+    pub fn constraints_covering<'a>(
+        &'a self,
+        column: &'a ColumnRef,
+    ) -> impl Iterator<Item = &'a ConstraintCoverage> + 'a {
+        self.constraints.iter().filter(move |c| c.covers(column))
+    }
     /// Look up the captured identity of a fully qualified column.
     pub fn column_id(&self, c: &ColumnRef) -> Option<&ColumnId> {
         self.column_ids.get(c)
@@ -198,7 +314,7 @@ impl Snapshot {
         canonical_dependents.sort_by_cached_key(|d| {
             serde_json::to_vec(d).expect("schema serialization is infallible")
         });
-        let canonical = if self.column_ids.is_empty() {
+        let mut canonical = if self.column_ids.is_empty() {
             serde_json::to_vec(&(
                 canonical_relations,
                 canonical_dependents,
@@ -214,6 +330,13 @@ impl Snapshot {
             ))
         }
         .expect("schema serialization is infallible");
+        // Constraint coverage joins the fingerprint only when captured, so
+        // snapshots without it keep their earlier fingerprints.
+        if !self.constraints.is_empty() {
+            canonical.extend(
+                serde_json::to_vec(&self.constraints).expect("schema serialization is infallible"),
+            );
+        }
         self.fingerprint = Sha256::digest(canonical).into();
     }
     /// Resolve a relation by exact stored name, walking the search path when unqualified.
@@ -475,6 +598,32 @@ mod tests {
         let direct = s.generated_reads();
         assert_eq!(direct.len(), 1);
         assert_eq!(names(direct.values().next().unwrap()), ["other", "secret"]);
+    }
+    #[test]
+    fn constraints_are_canonical_fingerprinted_and_optional_in_json() {
+        let base = Snapshot::new(vec![relation("public")], vec![], vec![], 0);
+        assert_eq!(base.clone().with_constraints(vec![]).fingerprint, base.fingerprint);
+        let key = |name: &str, columns: &[&str]| ConstraintCoverage {
+            schema: "public".into(),
+            table: "items".into(),
+            kind: ConstraintKind::Unique,
+            name: name.into(),
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            other: vec![],
+            inexact: false,
+            nulls_equal: false,
+        };
+        let a = base.clone().with_constraints(vec![key("b", &["code"]), key("a", &["id"]), key("a", &["id"])]);
+        let b = base.clone().with_constraints(vec![key("a", &["id"]), key("b", &["code"])]);
+        assert_eq!(a.constraints.len(), 2);
+        assert_eq!(a.fingerprint, b.fingerprint);
+        assert_ne!(a.fingerprint, base.fingerprint);
+        let code = ColumnRef { schema: "public".into(), table: "items".into(), column: "code".into() };
+        assert_eq!(a.constraints_covering(&code).map(|c| c.name.as_str()).collect::<Vec<_>>(), ["b"]);
+        let mut legacy = serde_json::to_value(&base).unwrap();
+        legacy.as_object_mut().unwrap().remove("constraints");
+        assert_eq!(serde_json::from_value::<Snapshot>(legacy).unwrap(), base);
+        assert_eq!(serde_json::from_slice::<Snapshot>(&serde_json::to_vec(&a).unwrap()).unwrap(), a);
     }
     #[test]
     fn user_routines_are_canonical() {
