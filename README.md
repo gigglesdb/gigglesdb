@@ -7,6 +7,13 @@ as a server that PostgreSQL clients connect to, and it can replicate across
 three machines. Agent and service workloads get scoped task operations with
 explicit limits, approvals and receipts.
 
+For example, a task can let an agent requeue up to 25 failed jobs for one tenant
+within an incident window. Its durable receipt records the changes and budget
+charged, so a caller that loses the reply can recover the decision by operation
+ID and retry without applying it twice. See the [scoped repair API](crates/giggles-core/README.md#details-embedded-authority-apis)
+and [remote task requirements](crates/giggles-server/TASK_ACCOUNTING.md) for
+approval, accounting and access limits.
+
 > **Status: under active development.** The embedded SQL engine and the
 > development server are usable today. GigglesDB speaks a bounded subset of
 > PostgreSQL SQL and wire protocol. It is not a drop-in PostgreSQL
@@ -16,8 +23,8 @@ explicit limits, approvals and receipts.
 
 The repository also contains two sibling tools:
 
-- **[Skedaddle](crates/skedaddle/README.md):** a database migration tool with
-  an engine-neutral coordinator and PostgreSQL-to-PostgreSQL components.
+- **[Skedaddle](crates/skedaddle/README.md):** check database migration plans
+  and coordinate copy and catch-up for supported moves.
 - **[Nunya](crates/nunya/README.md):** a database gateway for AI agents that
   replaces protected values with session-scoped tokens, so agents can use
   data they never see.
@@ -73,6 +80,16 @@ cargo run --manifest-path crates/giggles-cli/Cargo.toml -- --create demo.db --sq
 cargo run --manifest-path crates/giggles-cli/Cargo.toml -- --open demo.db --sql "INSERT INTO notes VALUES (1, 'hello GigglesDB')"
 cargo run --manifest-path crates/giggles-cli/Cargo.toml -- --open demo.db --sql "SELECT * FROM notes LIMIT 10"
 ```
+
+The final command prints a table by default:
+
+```text
+id | body              | @version
+1  | "hello GigglesDB" | 1
+1 row(s), 0 affected
+```
+
+`@version` is the stored row version; use `--format json` for typed JSON output.
 
 For an interactive session:
 

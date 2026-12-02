@@ -4,25 +4,63 @@
 
 # Nunya
 
-Nunya gives AI agents a separate database entry point that replaces protected values with session-scoped tokens. Applications keep their existing direct database connections and drivers.
+Nunya gives AI agents a separate database entry point that replaces protected values with session-scoped tokens for approved lookups and writes. Applications keep their existing direct database connections and drivers.
 
-**Status:** Supports policy-controlled agent routes; agents must be isolated from direct database access and unmarked columns remain unprotected.
+**Isolation is required:** block agents from direct database access and keep upstream credentials private. Unanalysable operations fail closed.
+
+**Status:** Supports PostgreSQL, Spanner PGAdapter and native Spanner routes. Fresh local setup uses Tokenize defaults. Legacy policies can expose unlisted columns. See [policy defaults](#policy-defaults).
 
 Part of the GigglesDB project: [GigglesDB](../../README.md).
 
-Nunya is a separate database entry point for AI agents. Applications keep their existing direct database connections, connection strings and drivers. Agents use their own endpoint and access-session credentials; Nunya connects upstream with its own least-privilege role (`[upstream] user`) and replaces protected values with session-scoped tokens. Agents can carry tokens between approved columns without seeing the underlying values. Masked columns return a placeholder or SQL NULL. Unanalysable operations fail closed.
+## What the agent sees
 
-## Service behavior
+This demo uses the PostgreSQL harness and its legacy Show-default [example policy](examples/policy.toml). Email is tokenized, phone is masked, and `id` and `country` are plain. After completing the [PostgreSQL setup](#postgresql-deploy-once) and loading its session environment, run this with Python and Psycopg 3 installed:
 
-`nunya serve --config <path>` starts the configured routes and snapshot refresh; the service also starts the admin endpoint. Upstream TLS supports `disable`, `require` (encrypted, accepts any certificate), and `verify-full` (hostname verification against `ca_file` as the only trust root). Set `upstream.dialect` to `postgres` (default) or `spanner-pg` for Google PGAdapter. `max_connections` defaults to 256 and permits 1 through 10000 concurrent agent connections. Admin `POST /reload`, Unix SIGHUP and optional `policy_watch_ms` (100 through 3600000) re-read the config first, then attempt policy files independently; file watches wait for two identical consecutive changed reads, and a policy watch also re-reads config. Invalid config reloads apply nothing; restart-only changes are ignored with warnings while reloadable settings apply, preserving tokens, counters and valid sessions. Check the config and per-route policy outcomes in `GET /status`, including `restart_pending`, rather than relying on the reload response; see [reloadable and restart-only settings](site/docs/configuration.html#reload). Failed or unsafe snapshot refreshes retain the old snapshot until its age causes NY008 refusals. Ctrl-C or SIGTERM stops accepting and allows sessions up to 30 seconds to drain.
+```python
+import psycopg
 
-## Threat model
+with psycopg.connect() as conn:
+    row = conn.execute(
+        "SELECT id, email FROM customers WHERE id = %s", (3,)
+    ).fetchone()
+    print(row)  # Illustrative: (3, 'tok_email_...')
+    token = row[1]
+    rows = conn.execute(
+        "SELECT id, country FROM customers WHERE email = %s", (token,)
+    ).fetchall()
+    print(rows)  # [(3, 'US')] with the seeded harness data
+```
 
-Agents must have no direct route to the database. Enforce this with network isolation and keep upstream credentials away from agents. Nunya does not protect against someone holding the database's own credentials. Unmarked columns are not protected. Counts of shared values remain visible, including equality relationships within a token domain and scope. Protect principal and session secrets, root keys, state files and logs using filesystem permissions. Plaintext mode is only appropriate on a trusted local network.
+The printed token is illustrative. The code binds the actual returned token in the same access session. Reconnects preserve its scope. A new isolated scope needs fresh tokens. See the [walkthrough](site/docs/walkthrough.html#read) and [driver checks](harness/drivers/psycopg_check.py).
+
+## Start here
+
+| Goal | Start here |
+| --- | --- |
+| Build the gateway | [Install from source](#install-from-source) |
+| Try PostgreSQL with seeded data | [PostgreSQL setup](#postgresql-deploy-once), then [connect](#postgresql-connect) |
+| Try native GoogleSQL | [Spanner emulator setup](#start-with-the-spanner-emulator) |
+| Deploy remotely or through PGAdapter | [Configuration](site/docs/configuration.html), [Spanner](site/docs/spanner.html) and [security](site/docs/security.html) |
+
+## Install from source
+
+Both routes use the same `nunya` binary. From `crates/nunya`, build with Rust and Cargo, then put `target/release` on PATH:
+
+```sh
+cargo build --release
+```
+
+The build needs libclang/LLVM because `pg_query` uses bindgen. On Windows, set `LIBCLANG_PATH` to the LLVM bin directory before building, for example:
+
+```powershell
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+```
+
+A [container build](#container-or-service) is also available.
 
 ## Quick start
 
-Deploy once, provision a principal, then connect through an access session. The [site quickstart](site/docs/quickstart.html) has the local harness and Windows instructions. See [configuration](site/docs/configuration.html) for other deployment options.
+Deploy once, provision a principal, then connect through an access session. See [configuration](site/docs/configuration.html) for other deployment options.
 
 ### Start with the Spanner emulator
 
@@ -52,18 +90,13 @@ nunya principal grant reporting-agent --route spanner-native=read-only
 nunya session acquire --principal reporting-agent --principal-secret-file principal.secret --route spanner-native --ttl 1h
 ```
 
-Use `nunya session env` for the native Spanner connection environment.
+Use `nunya session env` for `NUNYA_SPANNER_BEARER`, `NUNYA_SPANNER_ENDPOINT` and `NUNYA_SPANNER_DATABASE`. These configure a native client. Configure your Spanner gRPC client to connect to that endpoint and send the bearer as `Authorization: Bearer ...` metadata. The [native authentication guide](site/docs/spanner.html#authentication) shows the request format.
+
+For a first read against the seeded emulator, submit `SELECT Email FROM Customers LIMIT 1`. With the fresh Tokenize policy, the result is an opaque token. Reuse that returned STRING as named parameter `@email` in `SELECT Email FROM Customers WHERE Email = @email`. The same session returns the same token. The [Spanner guide](site/docs/spanner.html#native) covers client requests and supported RPCs. Ordinary analytics on `Id` or `Country` require explicit Show rules under this fresh policy. The PostgreSQL demo above uses its legacy example policy.
 
 ### PostgreSQL: deploy once
 
-Build from this crate with `cargo build --release` and put `target/release` on PATH. On Windows, point `LIBCLANG_PATH` at the LLVM bin directory before building because `pg_query` uses bindgen.
-
-```powershell
-$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
-cargo build --release
-```
-
-Copy `examples/nunya.toml` and `examples/policy.toml` into a private configuration directory. Set the upstream host, port and database, and mark every sensitive column before exposing the gateway. The example points to the [local harness](#local-harness) on loopback port 16432.
+Start the [local PostgreSQL harness](#local-harness) for a seeded `app` database. Copy [`examples/nunya.toml`](examples/nunya.toml) and [`examples/policy.toml`](examples/policy.toml) into a private configuration directory. The config points to that harness on loopback port 16432. This example policy uses legacy Show defaults: mark every sensitive column before exposing the gateway. For another database, set its upstream host, port, role and database and write a matching policy.
 
 Set `password_file = "upstream.password"` under `[upstream]`. In the private directory, use `umask 077` on Unix or a private ACL on Windows. In Bash, write the upstream password and start Nunya.
 
@@ -121,6 +154,22 @@ nunya session revoke --principal-secret-file principal.secret
 
 Revocation or expiry ends active work and closes PostgreSQL connections. NY011 reports that access ended; NY012 reports a forwarded write whose outcome was not observed. Reconcile an uncertain write before retrying; Nunya never replays it. See [operations](site/docs/operations.html) for revocation, private-network reachability and recovery, and the [reload settings table](site/docs/configuration.html#reload) before changing a running service. A state restore can bring back revoked sessions: revoke all sessions or disable affected principals before serving traffic after any restore.
 
+## Service behavior
+
+`nunya serve --config <path>` starts the configured routes and snapshot refresh; the service also starts the admin endpoint. Upstream TLS supports `disable`, `require` (encrypted, accepts any certificate), and `verify-full` (hostname verification against `ca_file` as the only trust root). Set `upstream.dialect` to `postgres` (default) or `spanner-pg` for Google PGAdapter. `max_connections` defaults to 256 and permits 1 through 10000 concurrent agent connections. Admin `POST /reload`, Unix SIGHUP and optional `policy_watch_ms` (100 through 3600000) re-read the config first, then attempt policy files independently; file watches wait for two identical consecutive changed reads, and a policy watch also re-reads config. Invalid config reloads apply nothing; restart-only changes are ignored with warnings while reloadable settings apply, preserving tokens, counters and valid sessions. Check the config and per-route policy outcomes in `GET /status`, including `restart_pending`, rather than relying on the reload response; see [reloadable and restart-only settings](site/docs/configuration.html#reload). Failed or unsafe snapshot refreshes retain the old snapshot until its age causes NY008 refusals. Ctrl-C or SIGTERM stops accepting and allows sessions up to 30 seconds to drain.
+
+## Threat model
+
+Counts of shared values remain visible, including equality relationships within a token domain and scope. Protect principal and session secrets, root keys, state files and logs using filesystem permissions. Plaintext mode is only appropriate on a trusted local network. See [security](site/docs/security.html) and [limitations](site/docs/limitations.html) for the full boundary.
+
+## Policy defaults
+
+Fresh local `serve` setup creates `policy.toml` beside the config when no policy path is specified. It uses `version = 2` and `default = "tokenize"`. Supported unlisted scalar columns receive separate persisted private domains. They do not automatically share equality across columns. Unsupported types return SQL NULL. JSON/JSONB is withheld unless path rules release selected content. Explicit Show rules release plaintext. Explicit blind or masked rules select their declared treatments.
+
+For PostgreSQL, default tokenization supports text/varchar/char, int4/int8, UUID, date, timestamp and timestamptz. Unlisted smallint, Boolean, numeric, bytea, enum, array and other unsupported types are masked. Native Spanner maps supported STRING, INT64, DATE and TIMESTAMP scalars to the same treatment model. Missing or unsafe identity bindings withhold values. See [policy types and defaults](site/docs/policy.html#structure) for details.
+
+Legacy policy files without `version` use Show defaults, as does v2 `default = "show"`: ordinary unlisted columns are plain. This includes the supplied PostgreSQL example policy and the policy fragment below. Generated columns and views still inherit protection from their inputs as described in the [policy reference](site/docs/policy.html#generated-columns). Changing an existing deployment to Tokenize is an explicit policy migration. Startup does not overwrite its existing policy.
+
 ## Per-route policies
 
 Each route accepts its own `policy` path; relative paths resolve against the configuration file's directory. The optional top-level `policy` is the fallback for routes without their own key:
@@ -137,7 +186,7 @@ policy = "spanner-policy.toml"  # native Spanner route validates only against it
 # ...
 ```
 
-These are configuration fragments; add the remaining route settings. A configured route without an effective policy fails startup with `upstream.policy: required path missing (no service-level policy)` or `spanner_native.policy: required path missing (no service-level policy)`. Unknown keys are refused. To use the old single-policy behavior, point both routes to the same file, directly or through the fallback. Files with the same canonical path form one reload unit. `policy_watch_ms` stays top-level and applies to every file. Each route validates its policy only against its own catalog, including during `nunya policy check`, so a column present on only one route can be protected there.
+These are configuration fragments. Add the remaining route settings. Without a service-level or route-level path, local `serve` uses `policy.toml` beside the config and creates the Tokenize default file if missing. An explicitly configured policy path must already exist. It is never generated or overwritten. Unknown keys are refused. To use the old single-policy behavior, point both routes to the same file, directly or through the fallback. Files with the same canonical path form one reload unit. `policy_watch_ms` stays top-level and applies to every file. Each route validates its policy only against its own catalog, including during `nunya policy check`, so a column present on only one route can be protected there.
 
 | Per route | Shared by the service |
 | --- | --- |
@@ -150,6 +199,8 @@ Every file must name the same `[readlog]` sink for statement, lifecycle and mana
 `policy_revision` is the SHA-256 of the route's own policy file. Statement records and management session views carry the session route's revision. Management `GET /v1/status` returns `policy_revisions`, an object mapping route IDs to revisions (null if unavailable), with the legacy `policy_revision` field present when one route exists or all routes share one revision, for older clients; `config_revision` identifies the last applied config file independently of policy revisions. Admin status fields and route-labeled metrics are documented in [operations](site/docs/operations.html#reload).
 
 ## Policy reference
+
+This is a legacy Show-default policy fragment, matching the PostgreSQL demo. For v2 Tokenize policies, keep read-log and snapshot-age settings in service configuration. See the [full policy reference](site/docs/policy.html).
 
 ```toml
 snapshot_max_age_ms = 60000
@@ -171,7 +222,15 @@ masked = true
 placeholder = "[hidden]"
 ```
 
-Each column has exactly one treatment: `blind` names a declared domain; `masked = true` replaces output with `placeholder`, or SQL NULL when omitted. Placeholders require textual columns. Domain names start with a lowercase letter and contain lowercase letters, digits or underscores (maximum 31 characters). Tokenization defaults to `off`; `on` requires per-session and per-principal limits and a principal window; the principal limit must be at least the session limit. The principal window persists across reconnects, new sessions and restarts. See the [policy reference](site/docs/policy.html#limits) for bounds and reload behavior. Domains can declare `range = { min = 0, max = 1048575 }` for supported bounded types. A range must contain at least 2^20 values and fit every participating column's type limits. Columns sharing a domain must have compatible types and ranges. PostgreSQL triggers and RLS policies are trusted upstream schema code and produce startup advisories instead of requiring Show rules on protected source columns. RLS still runs under the configured upstream role; its row visibility and write acceptance may depend on protected values. Catalog RLS reads cover explicit USING/WITH CHECK references, not called routine bodies. Operators must protect every destination of trigger copies or derived values, including audit tables and external sinks; Nunya enforces configured output treatments, not arbitrary upstream side effects (see [the schema-code trust boundary](site/docs/policy.html#validation)). Policies are validated against the actual upstream schema, including unsafe dependent objects; `nunya policy check` runs the same validation as a first `serve` start. A generated column without its own rule inherits the strictest treatment of the columns its expression reads (see [generated columns](site/docs/policy.html#generated-columns)). Writes to columns of a key, unique index, foreign key, check or exclusion constraint that involves a masked column accept only NULL, DEFAULT or a bare server-side generator such as `gen_random_uuid()`, `nextval('sequence')` or `GENERATE_UUID()` (not even NULL or DEFAULT, nor an omitted value, when a key or unique index treats NULLs as equal; use a `NULL_FILTERED` index on Spanner), and tokens reach a blind column only through keys whose blind columns share its domain and foreign keys that pair each column with one of the same treatment (shown, or blind in one domain), and rows of a table referenced by a foreign key cannot be deleted or rekeyed unless its column pairs match that way, so a write cannot confirm a guess of a stored protected value; `policy check` and `serve` warn about each such column (see [constrained columns](site/docs/policy.html#constrained-columns)).
+An explicit column rule selects one treatment: `show = true`, `blind = "domain"` or `masked = true`. Masking returns `placeholder`, or SQL NULL when omitted. Placeholders require textual columns. Domain names start with a lowercase letter and contain lowercase letters, digits or underscores, up to 31 characters.
+
+Explicit plaintext tokenization with `nunya_tokenize` defaults to `off` for declared domains. Enabling it requires per-session and per-principal limits and a principal window. The principal limit must be at least the session limit, and the window persists across reconnects, new sessions and restarts. A declared `range` must contain at least 2^20 values and fit every participating column's type. Columns sharing a domain need compatible types and ranges. See [domain settings](site/docs/policy.html#domains) and [tokenization limits](site/docs/policy.html#limits).
+
+Policies validate against the actual upstream schema, including dependent objects. `nunya policy check` runs the same validation as first startup. PostgreSQL triggers and RLS are trusted upstream code and produce startup advisories. RLS runs under the upstream role and can depend on protected values. Catalog analysis covers explicit USING/WITH CHECK references, not called routine bodies. Operators must protect destinations of trigger copies or derived values, including audit tables and external sinks. Nunya enforces output treatments rather than arbitrary upstream side effects. See [schema validation and the trust boundary](site/docs/policy.html#validation). Generated columns without their own rules inherit protection from their inputs. See [generated columns](site/docs/policy.html#generated-columns).
+
+By default, a key, unique index, foreign key, check or exclusion constraint involving a masked column restricts every constituent column, including shown ones, to NULL, DEFAULT, omission or a bare server-side generator such as `gen_random_uuid()`, `nextval('sequence')` or `GENERATE_UUID()`. NULL-equal keys and unique indexes also refuse NULL, DEFAULT and omitted values. Spanner `NULL_FILTERED` indexes avoid that NULL-equal restriction. An operator can set `allow_masked_key_writes = true` on an explicit masked column rule to accept that column's constraint disclosure. Every masked participant must opt in separately, including generated keys and their protected sources. The exception grants no general read or write access and leaves other checks intact. See [masked-key writes](site/docs/policy.html#masked-key-writes) for disclosure risks, identity repair and schema-change limits.
+
+Blind-column writes remain constrained by domain compatibility. Tokens pass through keys only when their blind columns share a domain. Foreign-key pairs must match treatments: shown, or blind in the same domain. Deleting or rekeying referenced rows requires those same pairings, so a write cannot confirm a guess of a protected value. The masked-column opt-in does not waive blind-domain restrictions or unresolved foreign-key checks. `policy check` and `serve` warn about constrained columns. See [constrained columns](site/docs/policy.html#constrained-columns).
 
 Explicit `[[column]]` rules apply only to tables. View columns inherit protection from the base columns in their analysed definitions; PostgreSQL materialized views follow the same rule. A view cannot take its own `show`, `blind` or `masked` column rule. See [views and materialized views](site/docs/policy.html#views).
 
@@ -209,7 +268,7 @@ digest, and every build runs the image with `--help`.
 
 ## Container or service
 
-Build from the repository root using `docker build -f crates/nunya/Dockerfile -t nunya .`. The image runs as uid 10001 and exposes port 6432. Mount a read-only configuration directory at `/etc/nunya` and a writable state directory owned by uid 10001 at the path configured by `state_dir`. Mount secret and TLS files read-only with permissions that let that uid read them. Set `[tls]` `cert_file` and `key_file` for agent TLS; without TLS, configuration requires explicit `allow_plaintext = true`. The admin address defaults to loopback port 6480; keep it private. Its `GET /health`, `GET /metrics`, `GET /status` and `POST /reload` routes have no authentication.
+Build from the repository root using `docker build -f crates/nunya/Dockerfile -t nunya .`. The image runs as uid 10001 and exposes port 6432. Mount a read-only configuration directory at `/etc/nunya` and a writable state directory owned by uid 10001 at the path configured by `state_dir`. Mount secret and TLS files read-only with permissions that let that uid read them. Set `[tls]` `cert_file` and `key_file` for agent TLS. Without TLS, plaintext is the default only when every agent listener binds to loopback; other addresses require explicit `allow_plaintext = true`. The admin address defaults to loopback port 6480; keep it private. Its `GET /health`, `GET /metrics`, `GET /status` and `POST /reload` routes have no authentication.
 
 For a service, use a dedicated unprivileged account, a private configuration directory, and a writable private state directory. Run `nunya serve --config /etc/nunya/nunya.toml`. Exit 0 means clean shutdown; exit 1 means a configuration or service error.
 
@@ -291,7 +350,7 @@ primary-key columns must all resolve; missing key/primary-key metadata refuses.
 Plain index equality, prefixes, ranges and all-keys reads pass through unchanged.
 Spanner still enforces its index coverage and normal Read key/column requirements.
 Blind and masked output columns still use normal tokenization and masking,
-including the default mask for unlisted columns in Tokenize policies.
+including SQL NULL for unsupported unlisted types in Tokenize policies.
 Protected native index equality has one narrow exception: one exact declared
 key of an ordinary, unmanaged `INDEX` whose trusted catalog proves `IS_UNIQUE`
 and `INDEX_STATE = READ_WRITE`. Declared components must be non-generated scalar

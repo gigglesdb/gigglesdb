@@ -2,84 +2,92 @@
 
 # Skedaddle
 
-Skedaddle is a database migration tool with an engine-neutral coordinator and PostgreSQL-to-PostgreSQL components.
+Skedaddle lets you check a migration plan offline, copy selected tables, and keep
+a supported destination catching up with source changes. It is part of
+[GigglesDB](../../README.md).
 
-**Status:** The operational runner assembles the local-filesystem backend; live PostgreSQL qualification and production readiness remain incomplete.
-
-Part of the GigglesDB project: [GigglesDB](../../README.md).
-
-Skedaddle is a database migration tool with an engine-neutral coordinator and
-PostgreSQL-to-PostgreSQL migration components. The milestone target is PostgreSQL
-16/17/18 on both endpoints, using logical replication through `pgoutput`.
-S3-compatible storage, GCS and local filesystem are buffer backend choices.
-The operational CLI runner currently assembles only the local-filesystem backend.
-
-This README describes implementation boundaries and incomplete qualification.
-The implementation notes report the foreground local-fs runner implemented and ordinary gates passing;
-live PostgreSQL qualification was not run. Production readiness and WAL-health
-collectors remain disconnected, so the default engine cannot claim verified-ready.
-A command being present does not establish a safe live migration.
+**Status:** The CLI uses a local-filesystem buffer. Live readiness checks are
+incomplete, so it cannot confirm a migration is ready for cutover
+(`--until verified-ready` is blocked).
 
 ## Quick start
 
-Run the existing harness from the repository root. Use a unique task directory
-in the script-required work root, selected with `-TaskRoot`; keep data at or below 1 GB. Docker-backed qualification
-requires Docker and the harness's pinned images. Run the disk guard first.
-These commands are operator instructions, not evidence of a completed run:
+Build prerequisites are Rust/Cargo and native C/C++ build tools. Skedaddle uses
+`giggles-core` with RocksDB enabled by default, including bindgen, so Clang/libclang
+must be available; the [container build](Dockerfile) also provisions CMake.
+Repository contributors should first apply the [local build settings](harness/README.md).
 
-```powershell
-$taskRoot = '<work-dir>'
-crates/skedaddle/harness/run.ps1 guard -TaskRoot $taskRoot
-crates/skedaddle/harness/run.ps1 p2 -TaskRoot $taskRoot
-crates/skedaddle/harness/cleanup.ps1 -Check -TaskRoot $taskRoot
+Start with the public offline check. From the repository root, create a sibling
+`../skedaddle-work` directory and copy the
+complete [example definition](#definition-reference) into
+`../skedaddle-work/migration.json`. Then run:
+
+```sh
+cargo run --manifest-path crates/skedaddle/Cargo.toml --bin skedaddle -- check ../skedaddle-work/migration.json
 ```
 
-The `p2` tier exercises coordinator/backend infrastructure, not a complete migration.
-The `pg-matrix` phase accepts `-PgVersion 16`, `17` or `18`. Other accepted phases
-are `p2-backends`, `p3`, `linux-fs` and `mutants`; their detailed coverage is not
-requalified here. Mutation runs need exclusive access to the source they mutate.
+This builds the CLI and prints a schema-version-1 JSON capability report. For
+the unchanged example, **exit 2 (`blocked`) is expected**: `data` contains the
+definition digest and capability items, including unverified
+`postgresql.preflight` and `selected_objects[0]`. Each item includes evidence and
+remediation. Invalid JSON/definitions exit 3. Exit 0 means no critical offline
+blockers; it never establishes live readiness.
 
-The harness checks host/Docker disk headroom, uses ephemeral loopback ports and
-labels resources `skedaddle.test=<run-id>` in project `skedaddle-<run-id>`.
-Normal teardown is scoped to the run. After interruption, use its exact recorded
-run ID and the same task root, then check for leftovers:
+The output includes these envelope fields (excerpt):
 
-```powershell
-crates/skedaddle/harness/cleanup.ps1 -RunId <run-id> -TaskRoot $taskRoot
-crates/skedaddle/harness/cleanup.ps1 -Check -TaskRoot $taskRoot
+```text
+"schema_version": 1,
+"command": "check",
+"outcome": "blocked",
+"exit_code": 2,
+"problem": {
+  "what": "Offline capability assessment has blocking items"
+}
 ```
 
-Unscoped teardown is rejected. Never prune unrelated Docker resources or remove
-another run's files. Preserve small logs/reports and remove only your task's
-regenerable bulk after its processes stop.
+The check needs no database, Docker, credentials or `--state-root`. It does not
+resolve the example's secret references, run hooks, or create a migration. The
+`<work-dir>` buffer placeholder can remain for this offline check. Before any
+live operation, choose a dedicated absolute buffer path, supply real endpoint
+references and review the restrictions below. `init` commits a definition and
+needs an explicit absolute `--state-root`; `start` can perform database effects.
 
-The run wrapper sets `CARGO_BUILD_JOBS=4` and uses `<TaskRoot>/target`
-when `CARGO_TARGET_DIR` is unset. It requires a fixed Windows work root
-and sets fixed sccache executable and cache paths.
+Contributor build/cache settings and Docker qualification commands are in the
+[harness guide](harness/README.md).
 
-For direct Cargo work, explicitly set these variables. Use a stable target per
-track and hold the project's exclusive heavy-Cargo lock during a build/test.
-Never share a target directory between concurrent builds.
+## Migration directions
 
-```powershell
-$env:CARGO_TARGET_DIR = '<work-dir>'
-$env:TEMP = "$taskRoot/temp"
-$env:TMP = "$taskRoot/temp"
-$env:SKEDADDLE_TEST_ROOT = "$taskRoot/test-root"
-$env:RUSTC_WRAPPER = '<sccache-executable>'
-$env:SCCACHE_DIR = '<work-dir>/sccache-cache'
-$env:SCCACHE_CACHE_SIZE = '100G'
-$env:CARGO_INCREMENTAL = '0'
-$env:CARGO_BUILD_JOBS = '4'
-```
+| Source → destination | CLI availability | Implementation / evidence |
+|---|---|---|
+| PostgreSQL 16/17/18 → PostgreSQL 16/17/18 | Copy/catch-up via `pgoutput`. | [Runner](src/runner/operational.rs), [tests](tests/runner.rs), [TLS matrix](harness/pg-matrix.md). |
+| MySQL 8.0/8.4 → PostgreSQL | Forward copy/catch-up, GTID ON. | [Runner](src/runner/mysql_forward.rs), [CLI/resume test](tests/mysql_runner.rs), [binlog captures](tests/fixtures/mysql/README.md). |
+| PostgreSQL → GigglesDB server | Forward copy/apply; explicit acceptance required. | [Preparation](src/runner/mod.rs), [apply adapter](src/gigglesdb/apply.rs), [real-server tests](tests/gigglesdb_apply.rs). |
+| Spanner → PostgreSQL | Components only. | [Snapshot/capture](src/spanner/mod.rs), [emulator captures](tests/fixtures/spanner/README.md). |
+| PostgreSQL → Spanner | Components only. | [Destination apply](src/spanner_dest/mod.rs), [apply tests](tests/spanner_apply.rs), [preflight tests](tests/spanner_dest_preflight.rs). |
+| GigglesDB → PostgreSQL; other pairs | Not assembled. | [Direction checks](src/runner/mod.rs), [source dispatch](src/runner/operational.rs). |
+
+All CLI runner paths require local-fs. Definitions also accept S3-compatible and
+GCS buffers, but the runner's cloud credential adapter is not qualified.
+Spanner components are not assembled by `start`/`resume`. GigglesDB embedded and
+distributed destinations are blocked; a server destination requires
+`destination.gigglesdb.accept_forward_only=true` and has no rollback.
+
+MySQL live `assess` requires explicit planning estimates and a decoder bound.
+GTID OFF file-position binding is not qualified for the runner; operational
+MySQL cutover and rollback remain blocked.
+
+The linked tests describe coverage and can skip when services are absent. MySQL
+captures qualify decoder inputs; Spanner captures come from an emulator.
+[Retained research](RETAINED_SPIKES.md) records historical campaigns. This evidence
+does not establish full production migration, cutover, rollback or provider qualification.
 
 ## Definition reference
 
 Definitions are strict version-1 JSON. Unknown fields are rejected at every level.
 Structural errors fail parsing; semantic validation collects errors. Durations
 use seconds and storage capacities use bytes. Every `json` fence in this file is
-consumed as a full definition by definition/local-sizing tests. Save the complete
-example outside the source checkout before using `skedaddle check`.
+consumed as a full definition by definition/local-sizing tests. Use the complete
+example for the offline quick start above.
 
 ```json
 {
@@ -175,14 +183,17 @@ example outside the source checkout before using `skedaddle check`.
 
 Object references have `schema`, `name` and `kind`; the example selects a `table`.
 An exclusion reason records intent, not proof an object was inspected. Do not
-select and exclude the same object. Additional object-kind and engine enum
-spellings are not independently audited here.
+select and exclude the same object. Other object kinds are `sequence`, `view`,
+`materialized-view`, `function`, `type` and `extension`; accepting a selector does
+not establish connector support for migrating it.
 
 ### Connections and references
 
-Both endpoints have `engine`, `version`, `connection_ref`, `tls` and `tls_ca_ref`.
-PostgreSQL 16/17/18 are the intended connector versions; a declared version is
-not a live observation. Other engines have no qualified M1 connector.
+The PostgreSQL example uses `engine`, `version`, `connection_ref`, `tls` and
+`tls_ca_ref` on both endpoints. Engine-specific `mysql`, `spanner` and `gigglesdb`
+blocks have separate requirements in the [definition types](src/definition.rs).
+PostgreSQL 16/17/18 are the declared version range; a declared version is not a
+live observation. See the migration-direction table for runner availability.
 
 `tls` defaults to `"require"`, which requires `tls_ca_ref`.
 `"disable-for-local-test"` is the explicit local-only exception and rejects a
@@ -270,14 +281,15 @@ retry; an operator-action result is durably latched for the admitted request.
 Each hook has `name`, `phase`, positive `timeout_seconds`, `command` and
 `secret_env`. `command` is an executable/argument array. `secret_env` keys name
 the supplied environment variables; its values are references. Do not embed
-credentials in arguments. The example uses `before-fence`; the full accepted
-phase enum is unverified in the permitted evidence. Parsing a phase does not
-prove a CLI operation invokes that hook.
+credentials in arguments. Operator phases are `pre-fence`, `post-activate`,
+`pre-rollback` and `post-rollback`. The example's `before-fence` is an alias for
+`pre-fence`; `after-cutover` aliases `post-activate`. `before-snapshot` parses
+but has no operator hook execution adapter. `on-rollback` is rejected as ambiguous.
 
 `rollback_contract` has `strategy`, positive `source_retention_seconds`, nonblank
-`procedure`, and `acknowledged_data_loss_window_seconds`. The example uses
-`restart-from-source`; other strategies are not independently audited here.
-A declared procedure is not evidence of qualified reverse replication.
+`procedure`, and `acknowledged_data_loss_window_seconds`. Strategies are
+`restart-from-source` and `external-procedure`. A declared procedure is not
+evidence of qualified reverse replication.
 
 ## CLI and JSON outcomes
 
@@ -285,12 +297,16 @@ The CLI exposes the command tree and wires the local-fs foreground
 runner. Use an explicit absolute `--state-root`. `--definition` must validate
 and match the committed definition (or the positional check/init definition).
 Init uses the first 24 hex characters of the definition digest as migration ID.
+Command availability also depends on the migration direction above. In
+particular, the MySQL runner assembles copy/capture/apply workers without the
+PostgreSQL fencing/cutover services, and GigglesDB destinations require explicit
+forward-only acceptance.
 
 | Command | Current boundary |
 |---|---|
 | `check <definition.json>` | Wired offline validation/capability report. |
 | `init <definition.json>` | Wired definition commit through the coordinator. |
-| `assess <id>` | Wired offline report; live assessment unqualified. |
+| `assess <id>` | Offline report for PostgreSQL; MySQL performs live preflight and requires `--estimated-copy-seconds`, `--planned-catchup-seconds` and `--max-decompressed-bytes`. |
 | `assess <id> --sample N` | Sampling not wired: exit 9; offline report/request retained, `sampling_performed=false`. |
 | `start <id>` | Wired local-fs foreground runner; default `--until catching-up`. |
 | `resume <id>` | Wired continuation, including Resume from Paused. |
@@ -310,13 +326,12 @@ Start/resume report `--until` choices `catching-up`,
 All stdout outcomes use schema-version-1 JSON envelopes, including usage errors,
 help and version. Status watch emits one envelope per line. The reported
 `schema_version` is 1; capability results retain structured report data.
-Problems/blockers provide `what`, `why`, `next_step`. The complete envelope schema
-and other exact field names are unverified in the permitted excerpts.
+Envelopes contain `schema_version`, `command`, `outcome`, `exit_code`, `data` and
+`problem`. A non-null `problem` provides `what`, `why` and `next_step`.
 
 | Exit | Outcome / interpretation |
 |---|---|
 | 0 | `success` |
-| 1 | Undocumented in current documented exit-code table; do not rely on the old input-error meaning. |
 | 2 | `blocked` |
 | 3 | `invalid-input` |
 | 4 | `illegal-transition` |
@@ -338,15 +353,12 @@ a preactivation abort can end in `aborted-to-source`.
 progress markers. This is a safety model, not proof all transitions are qualified.
 Readiness regression returns verified-ready to catching-up, not a sticky ready flag.
 
-Readiness is derived from fresh facts. C3b reports readiness assembly, current
-capture-health gating, WAL enforcement and durable coverage guards implemented
-and unit-qualified. Production readiness/WAL collectors are not connected by the
-existing PG constructors. The default engine fails closed and cannot claim
-verified-ready, including when `--until verified-ready` is requested. An offline
-check does not establish freshness, retention health or full validation.
-Confirmed conditions include policy lag, consecutive-check count, required full
-validation, fresh capture health and durable coverage. The full ten-fact checklist
-is unavailable in the permitted excerpts.
+Readiness is derived from fresh facts, including policy lag, consecutive checks,
+required full validation, capture health and durable coverage. The
+[runner readiness assembly](src/runner/readiness.rs) retains explicit gaps for
+live producers. The runner rejects `--until verified-ready`; reaching
+`catching-up` does not authorize cutover. An offline check does not establish
+freshness, retention health or full validation.
 
 ## Buffer durability, retention and failure domains
 
@@ -365,35 +377,34 @@ Inspect unfinished local staging objects; do not sweep an active writer's files.
 Checkpoint recovery does not scrub every older object. Old corruption below a
 valid checkpoint requires explicit full-history scrub. Retain authoritative history.
 
-E4b reports epoch-bound retention with contiguous applied prefix and both durable
+Retention is epoch-bound and requires a contiguous applied prefix and both durable
 checkpoints before collection, one candidate per cadence and restart proof.
 Completed ChunkRows remain pinned for authentication. Outages stop joined workers;
 a stale/replaced owner must not collect. An ownership-revoking journal outage
 joins workers, but the pause can remain unwritten while the journal is unavailable.
 Resume requires fresh-epoch handling and rejects a replacement-owner conflict;
 do not infer durable Paused from unavailable journal writes.
-E4b's final acceptance was blocked by a
-shared runner edit, and its live PG receipt-retention qualification was not run.
-The implementation notes report retention integrated, not a new live retention campaign.
+The [bounded retention implementation](src/runner/gc.rs) and tests do not
+establish live PostgreSQL receipt-retention qualification.
 
 WAL retention is separate from buffer GC. A stalled slot can retain source WAL.
 Configured budgets do not prove healthy retention or server headroom. Production
 WAL observations remain disconnected today; no live automatic WAL-safety guarantee
 is claimed. Do not advance acknowledgments or discard required coverage merely
 to relieve pressure. Coverage loss requires an explicit blocked/recovery decision.
-Exact WAL-health/retention thresholds and server stop/ack policy are unverified
-in the permitted evidence.
+Treat WAL headroom and slot retention as live operational checks; configured
+budgets alone do not establish a safe server stop/ack policy.
 
 ## Current PostgreSQL types and keys
 
-K1 qualifies catalog adapters for built-in bool, integers, numeric, text, varchar,
+PostgreSQL catalog adapters support built-in bool, integers, numeric, text, varchar,
 bpchar, bytea, uuid, date, time, timetz, timestamp, timestamptz, interval, json,
 jsonb and their built-in arrays. The decoder preserves numeric scale, temporal
 infinities, array dimensions/lower bounds and NULLs. Both endpoints need checked
 UTF8 server/client encoding; their type identities are qualified independently.
 Enum, domain, extension and unsupported built-in types block. Floats and their
 arrays block because text capture cannot qualify arbitrary NaN payload preservation.
-No lossy fallback is claimed. K4 blocks selected generated columns; exclude and
+No lossy fallback is claimed. Preparation blocks selected generated columns; exclude and
 recompute them rather than assume generated-value equivalence.
 
 Keys must be non-null, unique, immediate, valid and ready, with old tuples available
@@ -405,18 +416,18 @@ numeric, float, array, interval, timetz, JSON and JSONB ordering blocks. Support
 value types are not automatically supported key types. Keyless tables need a key
 or explicit exclusion.
 
-K3 provides partial-column adapters; K4 adds checked null/default/generated/identity
-evidence, resolving the earlier missing-evidence collection gap. Excluded required
+Partial-column adapters check null/default/generated/identity evidence. Excluded required
 destination columns need a default, generation or identity. Publication column lists
-and end-to-end excluded-column unreadability remain unqualified in available evidence.
+and end-to-end excluded-column unreadability remain unqualified.
 Filtering decoded output does not prove excluded bytes never crossed the connection.
 
 ## Security and operator responsibilities
 
-Require TLS and an explicit CA reference on every connection. Trust errors stop
-work. Trust summaries expose configuration/reference kind, not CA identifiers or
-certificate verification. The implementation notes report recursive CA-reference redaction in CLI
-output; committed journal references remain digest-bound. Secret **values** must
+Require TLS and an explicit CA reference on every network connection outside
+explicit local-test/emulator adapters. Trust errors stop work. Trust summaries
+expose configuration/reference kind, not CA identifiers or certificate verification.
+CLI output recursively redacts CA references; committed journal references remain
+digest-bound. Secret **values** must
 never enter journal, local state or diagnostics.
 
 The plan assigns separate least-privilege roles: source capture needs REPLICATION,
@@ -461,11 +472,10 @@ independent-history gates.
 
 - Zero downtime: the design targets measured minimal interruption.
 - Qualification beyond the local profile or above 1 GB.
-- MySQL, Spanner or GigglesDB connectors; these are later phases.
+- Arbitrary connector pairs or full CLI assembly for the component-only directions above.
 - Production cloud object-store, managed-PG or cloud-failover qualification.
-- A completed live PG16/17/18 migration, cutover, rollback or pooler campaign.
-- Live PG qualification by this docs work or the cited runner/catalog tasks;
-  gated live cases were not run.
+- Full live PG16/17/18 migration, cutover, rollback or pooler qualification from
+  the checked-in component tests and research records alone.
 - Verified-ready while default production collectors are absent.
 - Source-side unreadability of excluded columns from adapter filtering alone.
 - Safe side effects merely because a command parses or a definition validates.
